@@ -1,11 +1,11 @@
 # 05｜HP 多角色对话 Agent 产品文档
 
-> 架构口径更新（2026-10-23）：以 [Agent 架构确认基线](agent-architecture-handoff.md) 为准。前端只访问 Java；Java 保存业务问答；Python 使用 LangChain `create_agent`（底层 LangGraph）及 PostgreSQL checkpointer。同步滚动摘要保存在 checkpoint，不另建摘要表。本文描述确认方案，不据此新增上线或个人成果声明。
-
-> 文档类型：产品方案 / PRD 草案。  
-> 状态：已上线项目的产品与技术整理，含后续演进讨论；当前 Agent 技术选型、会话/turn/checkpoint 设计与流式链路见第 16.4—16.8 节。
-> 最后更新：2026-10-20。
-> 事实与方案更新（2026-10-20 本人确认）：Agent 与 RAG 均已上线并向 100 多所学校开放；本文记录的是项目整理及确认的目标技术方案。Agent 使用 LangChain 的 `create_agent`，由其底层 LangGraph runtime 执行；应用不手写 `StateGraph` 节点和边，配置 PostgreSQL checkpointer。Java `SseEmitter` 流式链路仍按第 16.6 节执行。不能把本文中的候选方案或未来能力表述成已经上线。
+> 架构基准：以 [20-Agent消息链路与故障恢复架构.md](20-Agent消息链路与故障恢复架构.md) 为准。本文已按该文档更新旧描述，保留角色场景和领域代码盘点；消息协议、存储职责、故障恢复和已知边界以第 20 文档为最终依据。
+> 文档类型：已上线项目的产品与技术说明。
+> 状态：慧批多角色 Agent 与 RAG 已上线，并向 100 多所学校开放。
+> 最后更新：2026-11-04。
+> 核心链路：前端 SSE → Java → RabbitMQ → Python Worker → Redis Stream → Java → 前端。业务消息、任务和状态由 Java 接口保存；Python checkpointer 直接保存执行状态，MongoDBStore 直接保存长期偏好。
+> 普通对话使用 create_agent；教案经模型路由进入显式 LangGraph Workflow。人工交互、主动终止、评测和长期偏好按第 20 文档执行，Outbox 等明确保留的优化项不能写成已实现。
 
 ## 1. 产品定义
 
@@ -31,19 +31,19 @@
 
 ## 3. 角色场景地图
 
-第一版只保留两条入口规则：产品定义的任务按钮直接进入确定性 Workflow；所有自由文本统一进入当前登录角色的 Agent。取消独立意图分类模型和前置文本路由，避免在 Agent 之外再维护一套意图、槽位和跨轮状态。
+产品任务按钮进入绑定流程；首次自由文本由模型判断是否属于教案生成，教案进入固定 LangGraph Workflow，其他问题进入当前角色 create_agent。人工回复和故障恢复直接恢复原 turn 与 checkpoint，不重新做意图路由。
 
 ### 3.1 教师：教学决策协作 Agent
 
-教师端不再把“课堂临场调整”和“课后分层跟进”列为核心需求。保留三个存在开放目标、动态取数和反复修改的场景，共用一个教学决策 Agent。
+教师端包含固定教案 Workflow，以及讲评共创、开放诊断等动态对话场景。它们复用角色、权限、工具和 RAG；教案流程及输出要求由产品定义，不因个人偏好改变。
 
-| 场景 | 典型请求 | 为什么不能只做固定 Workflow | Agent 的动态决策 | 最终产物 |
+| 场景 | 典型请求 | 执行方式与边界 | 编排与处理 | 最终产物 |
 | --- | --- | --- | --- | --- |
-| 学情驱动的备课与作业设计 | “结合六年级二班最近几次作业，帮我准备下周分数除法的复习课。课堂 40 分钟，基础比较差，不要安排太多计算。” | 教师的教学目标、课时、范围、学生基础和侧重点组合不固定；取哪些历史作业、是否补充教材证据、是否需要题目资源会随请求变化 | 澄清教学目标；选择班级和时间范围；查询历史表现；判断证据是否充分；按需检索资料或题目；生成方案并根据教师反馈反复修改 | 结构化备课方案、作业草案；可保存到业务系统并按需导出 |
+| 学情驱动的教案生成 | “结合最近几次作业，生成分数除法复习教案。” | 模型识别教案后进入固定 LangGraph Workflow | 查询作业与 RAG、大纲、分章生成与检查、预览和 interrupt 批准、图片处理与导出 | 草稿和 Word 文件引用，支持阶段进度及恢复 |
 | 批改后的讲评方案共创 | “这次作业只留 20 分钟讲评。不要逐题讲，帮我找出最值得讲的两个问题，并说明为什么。” | “取本次批改结果→聚合→生成总结”本身只是 Workflow；真正不固定的是教师如何选择教学目标、排除哪些错误、是否参考历史表现，以及如何根据反馈改变讲评策略 | 根据目标选择本次或历史数据；调用题目、学生、错因和知识点工具；验证某个问题是偶发还是持续；提出讲评取舍；接受“压缩时间、换重点、补证据”等修改 | 讲评目标、顺序、重点题、典型错误、时间分配；在小程序中预览并按需导出 DOC/PDF |
 | 开放式教学诊断与复盘 | “最近两个班应用题正确率都下降了，是题目变难了，还是某个知识点没掌握？” | 问题通常先有假设但没有固定分析口径；需要根据初步结果继续拆分班级、作业、题型、知识点和时间范围 | 先澄清比较口径；动态调用聚合工具；根据 observation 继续下钻或提出数据不足；区分事实、推断和待验证项；直到形成可以解释的结论或明确无法判断 | 带数据依据的诊断结论、待验证问题和教学复盘草案 |
 
-教师 Agent 的核心不是“自动写一份教案”，而是与教师共同完成一个无法一次性定义清楚的教学决策。固定取数、统计、文档渲染和保存仍由确定性工具完成。
+开放式教学决策由 Agent 动态推进，教案由显式 Workflow 控制。两者通过共享输出流和 Java 保存接口连接前端，不把教案写成一次生成全文或完全自由规划的 Agent 工具。
 
 ### 3.2 学生：个性化答疑与讲题 Agent
 
@@ -145,7 +145,7 @@ Agent 统一编排业务工具、文档 RAG 和题目服务，但不是每个对
 
 | Agent 场景 | Domain Tools | 文档 RAG | 题库/推荐服务 | RAG 的具体作用 |
 | --- | --- | --- | --- | --- |
-| 学情驱动的备课与作业设计 | 查询班级历史表现和已有任务 | 检索当前教材定义、方法和教参教学顺序 | 提供公开且可推荐的练习题 | 让备课方案与实际教材体系一致 |
+| 教案生成 Workflow | 查询作业与学情 | 检索教材、教参片段及图片引用 | 按固定流程需要提供练习材料 | 支持章节内容与素材依据，引用图片下载后嵌入 Word |
 | 批改后的讲评方案共创 | 查询本次及历史批改结果 | 检索教材方法、教参重难点和第三方方法总结 | 提供课堂例题和巩固练习 | 把批改统计转成有教材依据的讲评内容 |
 | 开放式教学诊断与复盘 | 负责主要分析和统计 | 仅在教师继续询问“教材如何处理、接下来怎样讲”时调用 | 仅在需要补充练习时调用 | 不参与正确率下降等事实判断，只补充教学处理建议 |
 | 学生个性化答疑 | 查询当前题目、本人作答和批改结果 | 学生要求课本方法、教材定义或换教材思路时调用 | 学生需要同类题时调用 | 根据指定教材改变讲解路径 |
@@ -156,38 +156,26 @@ Agent 统一编排业务工具、文档 RAG 和题目服务，但不是每个对
 
 ## 4. 按钮、Workflow 与 Agent 的关系
 
-### 4.1 两条入口规则
+### 4.1 入口与执行规则
 
-- **任务按钮：** 按钮由产品预先绑定 `actionCode` 和页面上下文，例如 `homeworkId`、`classId`、`studentId`，服务端校验后直接执行对应 Workflow，不调用 Agent。
-- **自由文本：** 无论用户表达的是报告、答疑、备课、计划、能力询问还是超范围请求，都直接进入 `Agent(role=当前登录角色)`，由 Agent 理解目标、补充条件、选择 Tool 和判断结束。
+- **任务按钮：**携带预定义 actionCode 与页面上下文，经 Java 校验后进入绑定流程。
+- **首次自由文本：**模型识别教案意图，教案进入固定 Workflow，其他请求进入当前角色 create_agent。
+- **人工回复：**恢复原 turn 的 interrupt，不当作新问题，也不重新路由。
+- **SSE 重连：**查询状态并续读共享输出，不重新投递生成任务。
 
-“打开聊天页”“围绕结果继续问”只是导航按钮，不代表一个固定任务；进入聊天页后的文字仍统一交给 Agent。
-
-### 4.2 正确架构：按钮执行固定流程，自由文本统一由 Agent 编排
+### 4.2 固定 Workflow 与开放 Agent
 
 ```text
-用户入口
-├─ 明确任务按钮
-│  → 服务端预定义 actionCode + 页面上下文
-│  → 确定性 Workflow
-│  → 结果页
-│  └─ 用户继续追问时进入 Agent
-│
-└─ 任意自由文本
-   → 根据登录身份选择 AgentProfile 与 Tool Set
-   → Agent 获取 observation 并判断下一步
-      ├─ 信息不足：继续查工具或向用户追问
-      ├─ 需要生成内容：形成草案并允许继续修改
-      ├─ 命中已有业务写操作：给出文字操作指引
-      └─ 目标完成：总结、生成产物并结束
+Java 创建 turn 并投递 RabbitMQ
+→ Python Worker 检查任务、身份与 checkpoint
+   ├─ 首次请求 → 模型路由 → 教案 Workflow / 当前角色 create_agent
+   ├─ 人工回复 → Command(resume=...) 恢复同一 turn
+   └─ 故障重投 → 恢复、补保存或 ACK
+→ 检查后的文本和进度写入每 turn 的 Redis Stream
+→ 任意健康 Java Pod 经 SSE 转发
 ```
 
-其中：
-
-- Agent 决定“为了当前目标，下一步做什么”；
-- Tool 负责一次可验证的查询或操作；
-- Workflow 负责按钮触发的固定流程以及 Agent Tool 内部的确定性子流程；
-- 修改分数、答案和重批不开放 Agent Tool；文件与草案等新产物只能通过受控产物 Tool 创建。
+模型根据业务工具结果发现信息不足时调用 ask_user，工具内部 interrupt；指定受控工具由 HumanInTheLoopMiddleware 审批。Workflow 固定节点不必全部作为模型工具开放。审批不代表所有正式数据修改接口均已开放，实际操作仍受角色白名单与业务权限限制。
 
 ### 4.3 不建议做成无边界的单 Agent
 
@@ -195,7 +183,7 @@ Agent 统一编排业务工具、文档 RAG 和题目服务，但不是每个对
 
 因此，更准确的产品表述是：
 
-> 一套角色感知的智能助手平台：产品任务按钮执行固定 Workflow，其他自然语言统一进入当前角色 Agent，由 Agent 基于会话历史和当前请求动态编排受控业务 Tool。
+> 一套角色感知的智能助手平台：固定任务使用 Workflow，自由文本中的教案经模型路由进入固定流程，其他问题由角色 Agent 编排工具；人工回复恢复同一 turn。
 
 ## 5. 不作为核心场景
 
@@ -273,7 +261,7 @@ Agent 统一编排业务工具、文档 RAG 和题目服务，但不是每个对
 
 #### 直接进入聊天框
 
-用户的任意自由文本直接进入当前角色 Agent，不经过独立意图模型：
+自由文本识别教案意图后进入固定 Workflow 或当前角色 Agent；能力引导与上下文选择遵守以下规则：
 
 1. 根据登录身份展示对应能力卡片，教师、学生和家长看到不同内容；
 2. 展示 3—5 条可直接点击的完整示例问题，而不是只写“请输入您的问题”；
@@ -294,7 +282,8 @@ Agent 统一编排业务工具、文档 RAG 和题目服务，但不是每个对
 - 不为了体现对话而机械追问；已有上下文可以确定时直接执行。
 - 一轮最多询问 1—2 个高影响条件，并优先提供可点击选项。
 - “最近”没有明确范围时必须澄清，或明确展示系统采用的默认范围并允许一键修改。
-- 多个孩子、班级、学科或作业可能匹配时，必须让用户选择，不能自行猜测。
+- 多个孩子、班级、学生姓名、学科或作业可能匹配时，模型调用 ask_user 生成问题及选项，由 interrupt 暂停，不能自行猜测。
+- 提问与回复保存为同一 turn 的历史消息；等待期间为 WAITING_HUMAN，不设超时，通过 RabbitMQ resume 恢复。
 - 每次范围发生变化，都要在回复中重新标明分析对象、时间、学科和纳入数据量。
 - 用户中途改变目标时保留仍然有效的上下文，重新规划剩余步骤。
 
@@ -311,40 +300,27 @@ Agent 统一编排业务工具、文档 RAG 和题目服务，但不是每个对
 
 教师和家长可查看所使用的业务数据范围；默认不展示 RAG 来源。用户明确询问课本位置时，只返回教材版本、册次和章节。学生端使用适龄表达，默认先提示后答案。任何结论都应标明分析范围与数据不足。
 
-### 6.6 教学方案与讲评文件
+### 6.6 教案 Workflow 与文件交付
 
-“讲课平台”不是独立系统，只是小程序中面向教师的一个讲课页面。Agent 可以从该页面进入并自动带入当前作业，不假设页面已经存在讲评顺序、重点题等保存能力。
-
-这里的“结构化”是新增的后台草案数据格式，不是教师目前能配置的功能。备课或讲评内容先在对话中按标题、环节、题目、讲解重点和时间等字段展示；教师明确要求生成文件或点击“生成文件”后，才创建 DOC/PDF 产物。
-
-大模型不直接生成二进制文件，也不直接操作对象存储。推荐流程：
+“讲课平台”是教师小程序的讲课页面，可以带入作业和班级上下文。教案进入固定 LangGraph Workflow，不由模型一次输出全文后重复作为 Tool 参数提交。
 
 ```text
-Agent 生成 TeachingPlanDraft 草案数据
-→ 教师预览并继续修改
-→ 教师明确确认生成 DOC/PDF
-→ Artifact Render Service 按模板生成 DOC/PDF
-→ 上传 OSS/TOS
-→ 数据库保存文件记录、业务关联和版本
-→ 前端收到生成完成状态并展示限时下载按钮
+查询作业 → 查询 RAG → 生成大纲
+→ 分章节生成、检查并保存草稿 → 展示预览
+→ interrupt 批准当前草稿版本
+→ 下载实际引用 RAG 片段的 OSS 图片
+→ Pandoc / pypandoc 按参考 Word 样式生成 DOCX
+→ 上传 OSS → 经 Java 保存最终文件引用及结果
+→ 前端展示下载入口
 ```
 
-`generate_teaching_plan_file` 只负责生成文件，不负责执行下载。真正的下载是浏览器/小程序根据已授权 URL 完成的前端操作，不是 Agent Tool。这样可以保证格式稳定、便于审计和版本管理，也避免每轮对话都生成无用文件。对象存储负责保存最终文件，不负责保存 Agent 的思考或会话状态。
+每章通过节点输出保存进度，条件边控制下一章；单章过长时再拆小节。大正文和素材位于受控草稿/文件存储，checkpoint 保存状态与引用。真实阶段 progress 经 Redis Stream 和 Java SSE 展示。
 
-它也不需要在所有教师对话中始终暴露给模型。只有当前会话已经存在可生成的草案，并且教师用自然语言明确要求“生成 PDF/DOC”时，才把该 Tool 加入本轮候选；如果教师点击页面上的“生成文件”按钮，前端直接调用同一个 Artifact Application Service，完全绕过模型。无论哪种入口，下载动作都由文件完成后的前端按钮执行。
+模型使用片段图片 ID 指定插入位置，Python 校验素材、映射 OSS 地址并下载后嵌入 Word；不插入全部检索图片。asset:// 是自定义占位，由导出节点转换，不是 Pandoc 原生下载协议；结构化素材地址不作为正文链接删除。
 
-用户已经导出文件后又要求修改内容时，不覆盖对象存储中的旧文件，也不直接编辑 DOC/PDF 二进制内容。系统修改数据库中作为唯一内容源的 `TeachingPlanDraft`，形成同一个逻辑文档的新版本，再重新渲染一个新文件：
+批准前可以保存内部草稿，不生成并上传最终 Word。内容修改后重新批准，拒绝时不执行被拒绝导出；导出按 turn 与已批准版本幂等。业务历史 metadata 保存文件引用，模型不直接操作本地文件或对象存储，下载由 Java 授权的前端入口完成。
 
-```text
-teachingPlanId=P100，draftVersion=1
-→ 导出 artifactVersion=1，文件 P100/v1.pdf
-→ 教师继续对话并要求修改
-→ 生成 draftVersion=2，parentVersion=1
-→ 导出 artifactVersion=2，文件 P100/v2.pdf
-→ 页面默认下载最新版，旧版本按保留策略用于审计或回退
-```
-
-因此产品语言可以说“修改这份讲评文件”，但技术实现是“修改同一份讲评方案的内容版本，并生成新的文件版本”。这样能避免 CDN/签名 URL 缓存、下载中的旧文件被覆盖、并发编辑和无法回退等问题。建议至少保存 `teachingPlanId`、`draftVersion`、`parentVersion`、`contentSnapshot`、`objectKey`、`createdBy` 和 `createdAt`。
+既有报表 PDF 与教案 Word 区分，不推定教案已支持所有导出格式。完整流程见第 20 文档第 17 节。
 
 ## 7. 角色权限与数据边界
 
@@ -366,30 +342,27 @@ teachingPlanId=P100，draftVersion=1
 | 学生要求直接给未作答题答案 | 先确认是订正还是进行中作业；默认采用分级提示 |
 | 家长未绑定孩子 | 引导完成绑定，不允许通过姓名搜索孩子 |
 | 数据之间冲突 | 展示冲突、停止强结论，并提供查看原始记录或联系教师入口 |
+| Java / SSE 故障 | 携原 turnId 和游标重连其他 Pod，不重复提交任务 |
+| 连续 60 秒无有效事件 | 仅重连一次，第二次超时提示繁忙；提示不写历史，后台继续 |
+| 等待补充或批准 | 展示 human_required，停止无输出计时，恢复原 turn，等待不设超时 |
+| 主动终止 | Java 保存请求，经统一 Pub/Sub 通知 Worker；实际停止后保存固定提示 |
+| 内容命中拦截或检查异常 | Python 停止回答，返回同一固定话术；已发送内容不撤回，历史仅保存话术 |
 
-## 9. 第一版优先级
+## 9. 已上线范围与业务边界
 
-### P0：三角色首发闭环
+### 9.1 多角色对话与固定任务
 
-- 教师：教学决策 Agent，优先落地批改后讲评共创；
-- 学生：个性化答疑与讲题 Agent；
-- 家长：学习报告分析 Agent + 周末/假期个性化学习计划 Agent；
-- 公共能力：角色鉴权、上下文选择、证据范围、会话历史和数据不足提示。
+教师支持讲评与开放诊断，学生支持已批改题目答疑，家长支持学习报告与计划。教案经模型路由进入固定 Workflow，分章生成并支持 RAG 图片、预览和批准导出。
 
-### P1：从分析走向行动
+### 9.2 共用平台能力
 
-- 教师学情驱动的备课/作业设计、开放式教学诊断与复盘；
-- 学生答疑中的多模态题目输入、图形化解释和适龄教学策略；
-- 家长跨学科问询、关注项跟进和家校沟通清单；
-- 接入教学资源 RAG，为讲评和辅导提供指定版本的教材、教参和辅导方法上下文。
+RabbitMQ 执行、Redis Stream 回放、SSE 重连、checkpoint 恢复、审批与主动追问、主动终止、Langfuse 评测和长期偏好按第 20 文档执行，不再列为整体尚未设计或未来才接入。
 
-### P2：受控业务操作
+### 9.3 不由框架能力推定的业务范围
 
-- 答案、解析、分数修改草案；
-- 教师确认后的提交与单题重批；
-- 批改异常诊断和运营人工分流。
+审批不自动开放全部答案、分数和重批接口；未在角色白名单内的操作使用既有页面。其他格式、多模态入口和管理角色能力也不能仅凭底层框架支持写成已上线。
 
-P2 有工程价值，但不是用户高频使用 Agent 的首要理由。
+Outbox 自动补投、Pub/Sub 漏通知兜底等保留第 20 文档明确的未实现或未确认边界。
 
 ## 10. 成功指标
 
@@ -428,15 +401,15 @@ P2 有工程价值，但不是用户高频使用 Agent 的首要理由。
 2. 已存在家长账号以及家长—孩子绑定关系；
 3. 可以根据身份 ID 获取不同时间的多次作业历史；
 4. 教师数据关联路径为“教师 → 班级 → 已布置作业 → 学生 → 学生提交 → 批改结果”；
-5. 所谓“讲课平台”是教师小程序中的一个讲课页面，已经支持按题目聚合查看作业、学生、错因和知识点，目前没有讲评方案的结构化保存能力；
-6. 教师导出格式可以按 DOC 或 PDF 设计；
+5. 所谓“讲课平台”是教师小程序中的讲课页面，支持按题目聚合查看作业、学生、错因和知识点；Agent 草稿由受控存储和 Workflow 保存，不把该页面的既有查询能力当作草稿编辑与保存实现；
+6. 教案批准后生成 Word，引用的 RAG 图片下载后嵌入；既有报表 PDF 与此区分；
 7. 学生答疑只针对系统中已经批改的题目，不支持拍照或输入新题；
 8. 家长可以查看本人孩子的题目批改详情、题目难度和知识点错因；
 9. 家长可以查看班级平均分、班级平均正确率等整体指标，但不能查看其他学生个体数据。
 
-仍需进一步确认：第一版的首要商业目标与首发角色是什么，这将决定教师、学生和家长能力是同期上线还是分阶段上线。
+三角色项目已上线，不再将首发角色、Runtime、人工交互和评测整体列为尚未设计。具体字段、文案与可靠性边界按第 20 文档保留，不在本文另作结论。
 
-技术 Runtime、领域工具、确认状态机和 Evaluation Harness 将在核心产品场景确认后继续细化。RAG 的产品与技术方案独立维护在 [06-HP教学资源RAG产品与技术方案.md](06-HP教学资源RAG产品与技术方案.md)。
+RAG 的领域方案见 [06-HP教学资源RAG产品与技术方案.md](06-HP教学资源RAG产品与技术方案.md)；与 Agent 链路、教案和记忆冲突时以第 20 文档为准。
 
 ## 12. Agent Tool 需求与现有代码匹配
 
@@ -448,14 +421,14 @@ Tool 是提供给 Agent 调用的稳定业务能力，不等同于把现有 Cont
 2. 身份、角色、家长—孩子绑定、教师—班级关系由 Runtime 注入和 Policy Guard 校验，不允许模型自行声明权限；
 3. 分数、正确率、平均值和趋势由确定性代码计算，大模型只解释结果；
 4. 班级分析优先返回聚合指标和少量授权样本，不能把全班所有原始作答直接塞入上下文；
-5. 保存讲评/学习计划、生成文件等 Agent 产物操作必须使用明确业务对象和幂等控制；修改答案、分数和批改结果继续使用现有页面，不作为第一版 Agent Tool；
+5. 产物使用明确对象、版本和幂等控制；教案保存/导出由 Workflow 节点承载，受控写 Tool 按角色白名单与审批执行，不原样开放全部领域修改接口；
 6. Tool 返回统一包含 `scope`、`data`、`evidence`、`dataQuality` 和 `nextCursor` 等信息，使 Agent 能判断证据范围和数据是否充分。
 
 身份鉴权、会话存储、Tool 白名单、最大调用次数、是否结束等属于 Agent Runtime/Harness，不作为模型可以自由调用的业务 Tool。
 
 ### 12.2 产品场景要求的 Tool 清单
 
-以下 17 项是产品能力盘点，用来检查数据和工程缺口，不代表必须注册成 17 个独立 Tool，更不代表每次模型调用都要暴露全部能力。相邻能力会在 12.5 中合并成更少的高层 Tool。
+以下 17 项是领域能力与旧接口的封装关系盘点，不是当前上线缺口清单，也不代表必须注册成 17 个模型工具。教案保存/渲染/导出在 Workflow 节点内执行，相邻查询按 12.5 合并。
 
 | 编号  | Tool 建议名                      | 主要角色     | 主要用途                            | 关键输入                                          | 核心输出                                          |
 | --- | ----------------------------- | -------- | ------------------------------- | --------------------------------------------- | --------------------------------------------- |
@@ -472,14 +445,16 @@ Tool 是提供给 Agent 调用的稳定业务能力，不等同于把现有 Cont
 | R11 | `get_representative_answers`  | 教师       | 为讲评挑选典型错误作答                     | homeworkId、questionId、错误类型、数量                 | 经授权的典型作答及选择依据                                 |
 | R12 | `list_pending_homeworks`      | 家长       | 制定周末/假期计划时优先纳入学校已有任务            | studentId、计划周期、学科                             | 未完成/待订正作业及截止时间                                |
 | R13 | `recommend_questions`         | 全部       | 按题目或知识点补充少量练习                   | 原题/知识点、年级、难度、数量、排除项                           | 推荐题和来源信息                                      |
-| R14 | `save_teaching_plan`          | 教师       | 保存 Agent 共创的备课或讲评草案             | planDraft、关联班级/作业、版本                          | planId、version、保存状态                           |
-| R15 | `generate_teaching_plan_file` | 教师       | 将已确认草案渲染为新的 DOC/PDF 文件版本        | planId、version、格式、idempotencyKey              | artifactId、异步任务状态和完成后的下载信息                    |
+| R14 | `save_teaching_plan`（教案为节点） | 教师 | 保存草稿与版本引用 | 草稿、班级/作业及版本 | 草稿 ID、版本及状态 |
+| R15 | `generate_teaching_plan_file`（教案为节点） | 教师 | 批准后将 Markdown 与引用图片转换成 Word 并上传 | 草稿、已批准版本、幂等标识 | 文件 ID、版本和下载引用 |
 | R16 | `save_learning_plan`          | 家长       | 保存或更新周末/假期学习计划                  | studentId、planDraft、周期、version                | planId、version、任务列表                           |
-| R17 | `search_teaching_resources`   | 教师、学生、家长 | 按需补充带引用的教学解释和资料                 | 查询、年级、学科、教材版本、ACL                             | 证据片段和 citation；依赖后续 RAG                       |
+| R17 | `search_teaching_resources` | 授权角色 | 检索教学资料，教案节点也可调用 | 查询、学科、教材版本及 ACL | 片段 ID、文本、图片 ID 与素材映射 |
 
-P0 应优先覆盖 R01—R10、R14—R16 所代表的产品能力，但实现时需要按场景合并，不逐项机械创建 Tool；R11—R13 按需接入，R17 属于 RAG 阶段。
+RAG 已上线，按角色及场景开放。通用交互另有 ask_user、审批中间件与 Workflow interrupt，不能因旧清单未列出就视为未实现。
 
-### 12.3 当前 HP 与 ChatBI 代码可以提供的能力清单
+### 12.3 既有 HP 与 ChatBI 领域代码能力盘点
+
+本表保留此前对原领域仓库的代码依据，说明可复用数据源，不以旧仓库是否包含新 Agent 代码否定第 20 文档的上线能力。下文封装缺口属于旧接口适配说明。
 
 | 编号 | 现有能力 | 主要代码依据 | 当前可提供的数据 | 结论 |
 | --- | --- | --- | --- | --- |
@@ -500,14 +475,16 @@ P0 应优先覆盖 R01—R10、R14—R16 所代表的产品能力，但实现时
 | E15 | 对象存储 | `TOSUtil`、`OSSUtil`、`FileController` | 字节上传、URL 转存、签名访问 URL | 可复用到 Agent 文件产物 |
 | E16 | 单次大模型调用与日志 | `LLMUtil`、`LLMRequestRecordMongoRepository` | 单轮文本/图片请求、token 与请求记录 | 不是 Agent Runtime；没有 Tool Calling 和多轮会话 |
 | E17 | 周报相关枚举 | `PDFBizTypeEnum.STUDENT_WEEK_ANALYSIS_REPORT`、`LlmBizEnum.WEEKLY_REPORT_*` | 表明系统曾为学生周报/PDF和建议预留业务类型 | 当前仓库未发现完整周报查询与聚合链路，不能视为现成 Tool |
-| E18 | 答案、分数、批改结果修改与重批 | `HomeworkLabelingService#updateBlankAnswer/updateQuestionScoreAndAnswer`、`ReviewTaskService#updateReviewResult`、`ReviewFeignController`、`EssayService#updateResultScore` | 修改定标答案/分数、学生批改结果、作文分数，以及单题或批量重批 | 现有产品已经有对应操作入口；第一版保留原页面执行，不封装成 Agent Tool |
+| E18 | 答案、分数、批改结果修改与重批 | `HomeworkLabelingService#updateBlankAnswer/updateQuestionScoreAndAnswer`、`ReviewTaskService#updateReviewResult`、`ReviewFeignController`、`EssayService#updateResultScore` | 修改定标答案/分数、学生批改结果、作文分数，以及单题或批量重批 | 原产品有对应入口；是否注册为 Agent Tool 以角色白名单为准，不能仅凭旧接口存在推定已开放 |
 | E19 | 单次作业题目与学生分析 | ChatBI `HwAnalysisController/Manager` | 题目正确率、常错题、分数分布、学生提交与错题情况、知识点掌握等 | 应作为班级分析 Tool 的主要确定性数据源 |
 | E20 | 学生周报与学习状态 | ChatBI `StudentWeekAnalysisController/Manager`、`StudentWeekReportDTO` | 正确率/得分率及变化、排名、知识点、作业列表、学科素养和建议 | 可直接支撑家长学习报告；任意时间范围需增加统一查询 Facade |
 | E21 | 班级周报与教学分析 | ChatBI `ClassWeekAnalysisController/Manager`、`ClassWeekReportDTO` | 班级作业量、正确率、薄弱知识点、作业详情与教学建议 | 可直接支撑教师周讲评和多作业分析 |
 | E22 | 教师/学校/区域分析 | ChatBI `SchoolBoardController/Manager`、`DistrictBoardController/Manager` | 教师、班级、学校排名与趋势，区域概览和日使用趋势 | 可作为管理视角扩展，不默认暴露给普通教师/家长 |
 | E23 | 分析建议与报表产物 | ChatBI Advice MQ Listener、`PdfGenerateController`、作文/周报相关服务 | 异步大模型建议、版本校验、PDF/Excel 生成与查询 | 可复用现有异步产物基础，统一到 Agent 草案版本模型 |
 
-### 12.4 需求 Tool 与现有代码匹配矩阵
+### 12.4 领域能力与旧接口的适配矩阵
+
+“需封装、需新增”描述相对于旧 Controller 的适配工作，不作为当前 Agent 项目的待办状态。
 
 状态定义：
 
@@ -532,26 +509,24 @@ P0 应优先覆盖 R01—R10、R14—R16 所代表的产品能力，但实现时
 | R11 `get_representative_answers` | B | E06—E10 | 需定义典型样本选择规则、数量限制、教师权限和返回脱敏策略 |
 | R12 `list_pending_homeworks` | C | E05、E06 | 当前集成以“按作业查学生提交”为主，缺按 studentId 查询待完成任务的上游接口 |
 | R13 `recommend_questions` | A | E13 | 增加角色权限、数量上限、去重和来源说明即可接入 |
-| R14 `save_teaching_plan` | D | 无 | 需新增讲评/备课草案、版本和业务关联模型 |
-| R15 `generate_teaching_plan_file` | B+D | E14、E15 | 可复用异步记录和对象存储，但需新增通用 DOC/PDF 模板渲染、版本管理与 Agent 草案关联；实际下载由前端完成 |
+| R14 `save_teaching_plan` | D（相对旧接口） | 受控草稿存储 | 教案节点保存正文、版本与引用，checkpoint 保存执行状态 |
+| R15 `generate_teaching_plan_file` | B+D（相对旧接口） | E14、E15 | 教案批准后用 Pandoc、参考 Word 样式及引用图片导出，Java 保存文件引用 |
 | R16 `save_learning_plan` | D | 无 | 需新增计划、每日任务、关联题目、状态和版本模型；是否同步学生端待产品确认 |
-| R17 `search_teaching_resources` | E | ES/VikingDB 基础设施可借鉴 | 需要独立教学资源知识库、ACL、混合检索、rerank 和 citation，不复用现有题目去重集合 |
+| R17 `search_teaching_resources` | E（RAG 领域） | 独立教学资料索引 | 提供 ACL、混合检索、重排和素材引用，不复用题目去重集合 |
 
-### 12.5 第一阶段最终 Tool Catalog
+### 12.5 高层能力目录与通用交互
 
-不要先把所有现有接口注册成几十个细粒度 Tool。17 项产品能力不等于 17 个模型可见 Tool。第一阶段最终确认以下 10 个高层 Tool：
+业务能力按角色组合，教案保存/导出属于固定节点，不要求始终暴露给模型。以下列出能力名称，不把数量写成永久固定的工具总数：
 
 ```text
-1. search_homeworks
-2. get_class_homework_analysis
-3. get_question_context
-4. get_student_question_context
-5. get_student_learning_report
-6. get_representative_answers
-7. recommend_questions
-8. save_teaching_plan
-9. generate_teaching_plan_file
-10. save_learning_plan
+业务查询与产物：
+search_homeworks / get_class_homework_analysis / get_question_context
+get_student_question_context / get_student_learning_report
+get_representative_answers / recommend_questions / save_learning_plan
+search_teaching_resources
+
+通用交互：ask_user
+教案节点：保存草稿、批准导出、生成 Word 并上传
 ```
 
 #### 为什么删除 `get_class_learning_trend`
@@ -592,7 +567,7 @@ P0 应优先覆盖 R01—R10、R14—R16 所代表的产品能力，但实现时
 - `get_student_question_review` 与学生/家长所需的题目事实合并为 `get_student_question_context`，一次返回题干、标准答案、解析、学生作答和逐空批改结果；
 - `get_class_benchmark`、`get_error_reason_summary` 先作为班级分析和学生报告中的可选统计模块，不必立即成为独立 Tool；
 - `list_pending_homeworks` 在上游查询能力补齐后，可并入 `get_student_learning_report` 的计划输入数据；
-- `search_teaching_resources` 在 RAG 上线时作为第 11 个 Tool 独立加入，避免把知识检索和业务数据查询混在一起。
+- `search_teaching_resources` 独立提供 RAG；各业务场景共用 ask_user，不为每个查询工具硬编码整套追问。
 
 底层 E05—E13 继续作为这些 Tool 的领域服务和数据来源，不直接全部暴露给模型。这样可以控制 Tool 数量、减少模型规划难度，并将权限、聚合口径和数据裁剪固定在服务端。
 
@@ -614,13 +589,13 @@ HP 不应在每次推理时暴露完整 Tool Catalog，而应使用三级筛选�
 = 本次模型调用可见的 Tool Set
 ```
 
-建议第一阶段的角色默认集合：
+按角色和场景配置的可见能力：
 
 | 角色 | 默认可见 Tool | 数量 |
 | --- | --- | --- |
-| 教师 | `search_homeworks`、`get_class_homework_analysis`、`get_question_context`、`get_representative_answers`、`recommend_questions`、`save_teaching_plan`、`generate_teaching_plan_file` | 7 |
-| 学生 | `get_student_question_context`；只有答疑后明确需要巩固时再开放 `recommend_questions` | 1—2 |
-| 家长 | `search_homeworks`、`get_student_learning_report`、`get_student_question_context`、`recommend_questions`、`save_learning_plan` | 5 |
+| 教师 | 作业、班级、题目、典型作答、推荐题、RAG 和 ask_user；教案使用 Workflow | 按场景裁剪 |
+| 学生 | 本人题目上下文、ask_user，按需推荐题和 RAG | 按场景裁剪 |
+| 家长 | 孩子作业/报告/题目、学习计划、ask_user，按需推荐题和 RAG | 按场景裁剪 |
 
 这里的“可见”是指模型本轮可以选择调用，不是指前端向用户展示内部 Tool 名称。产品界面仍然展示“分析本周学习”“讲解这道题”“制定周末计划”等用户语言。
 
@@ -707,22 +682,11 @@ public StudentQuestionContext execute(Input input, AuthContext auth) {
 
 ### 12.9 精简入口与基于会话历史的续接
 
-#### 12.9.1 取消独立意图路由
+#### 12.9.1 教案路由与普通对话
 
-第一版不再建设 Entry Router、廉价意图模型、意图枚举、`PendingRoute` 或独立槽位提取流程。入口只有两个确定分支：
+首次自由文本由模型输出固定结构的意图：教案进入显式 LangGraph Workflow，其他问题进入当前角色 create_agent。按钮有 actionCode 时进入绑定流程，不能继续描述为“取消所有前置路由”。
 
-```text
-前端任务按钮
-→ 校验登录态、角色、actionCode 和页面资源
-→ 直接执行服务端绑定的确定性 Workflow
-
-任意自由文本
-→ 校验登录态并确定 TEACHER / STUDENT / PARENT AgentProfile
-→ 使用 conversationId 调用同一个 Agent Runtime
-→ Agent 理解目标、调用 Tool、追问或结束
-```
-
-这样不会在 Agent Graph 外再维护一份意图状态。模型理解用户目标本来就是 Agent 的职责；第一版为了省一次模型调用而增加分类器、槽位状态和转交协议，工程收益不足。
+人工回复用原 turn 的 Command(resume=...) 恢复；故障重投检查业务状态和 checkpoint；SSE 重连只读共享输出流。以上三者不重新识别意图、不重复创建任务。
 
 #### 12.9.2 Workflow 结果如何衔接 Agent
 
@@ -740,38 +704,24 @@ public StudentQuestionContext execute(Input input, AuthContext auth) {
 
 这样固定流程保持确定性，开放追问才使用 Agent。
 
-#### 12.9.3 缺少信息时如何续接
+#### 12.9.3 缺少信息时如何暂停与续接
 
-自由文本一旦进入 Agent，后续追问不退出当前会话，也不转交给另一个分类器。Python 从同一 thread 的 checkpoint 恢复摘要后的消息状态，结合本轮页面上下文和登录身份构造模型输入：
-
-```text
-checkpoint_messages（摘要后的 Agent state）
-auth_context（每次请求从可信登录态重新构造）
-page_context（每次请求按需加载）
-active_goal（可以从最近消息提取；重要任务约束可单独结构化保存）
-known_constraints（按业务需要持久化）
-last_tool_observations（只有后续需要复用时才保存引用或摘要）
-current_draft_ref（存在可修改产物时保存）
-```
-
-例如：
+模型结合当前问题及工具结果调用 ask_user，生成问题和选项；工具内部 interrupt，将执行位置保存到 checkpoint。
 
 ```text
-家长：分析一下孩子最近的学习
-→ Agent 根据上下文发现时间和学科不明确
-→ Agent：您更想看最近一周、一个月还是本学期？需要限定学科吗？
-→ 助手追问作为普通消息落库，本轮结束
-
-家长：最近一个月，只看数学
-→ 使用同一个 conversationId 发起新请求
-→ 以新 turn_id 发起请求；Python 以同一 thread_id 恢复 checkpoint，仅追加本轮新输入
-→ Agent 调用 get_student_learning_report
-→ 根据 observation 回答；必要时继续追问
+家长：分析孩子最近的数学学习
+→ 模型发现时间范围不明确，调用 ask_user
+→ 保存 interrupt，经 Java 保存提问及 WAITING_HUMAN
+→ 发布 human_required，可靠保存后 ACK，释放 Worker
+→ 家长回复“最近一个月”
+→ Java 保存本轮 USER 回复，投递 RabbitMQ resume
+→ Python 在同一 conversationId / turnId 使用 Command(resume=...)
+→ 回复成为 ask_user 返回值，模型继续查询和分析
 ```
 
-追问句由 Agent 生成。前端仍可把常用回答显示成快捷选项，但它们只是对 Agent 文本的结构化交互优化，不形成独立槽位路由系统。用户改变目标时，Agent 直接根据最新消息更新 `activeGoal`。
+等待不设超时，active_turn_id 保留，同一会话不接受另一个新问题；重进恢复卡片，后台仍校验候选 ID 与权限。
 
-普通的用户追问不视为挂起中的任务：模型已经生成追问并结束本轮，用户补充信息后作为新请求进入，依赖同一 thread 恢复的 Agent state 继续理解上下文；这一交互本身不要求 checkpoint。本项目仍决定配置 PostgreSQL checkpoint，以持久化 Agent thread 状态并支持后续恢复能力；后台续跑任务的发现、调度与聊天消息仍分别建模。
+任务真正结束后的新问题才新建 turn。不能把 interrupt 追问写成“本轮完成、补充后创建新 turn”。输入结合累计摘要、近期消息、可信身份、页面上下文与有效长期偏好。
 
 #### 12.9.4 一套 Runtime，三个角色配置
 
@@ -787,7 +737,7 @@ Agent(role=PARENT)   → 家长 Prompt + 家长 Tool Set + 家长数据域
 
 ### 12.10 模型调用、会话保存与 Prompt Cache：概念澄清
 
-这里不应包装成三个独立的“高级架构能力”。对 HP 来说，核心事实很简单：模型本身没有可靠的业务记忆，Java 保存业务问答，Python 在下一次模型调用时从 PostgreSQL checkpoint 恢复 Agent state。这是同一条多轮对话链路的两个环节。
+模型推理依赖当前输入。Java 保存业务历史与任务，Python 从 checkpoint 恢复会话状态，并从 MongoDBStore 加载跨会话偏好；Prompt Cache 只优化模型计算，不替代这些持久化。
 
 #### 12.10.1 模型调用与后端会话保存是同一条链路
 
@@ -797,27 +747,31 @@ HP 的实现可以直接理解为：
 
 ```text
 用户发送消息
-→ Java 登记本轮用户消息，转发当前输入和可信业务上下文
-→ Python 按稳定 thread_id 恢复 checkpoint；达到阈值时先同步摘要
+→ Java 保存问题、创建 turn，将任务及可信上下文投递 RabbitMQ
+→ Python Worker 恢复 checkpoint、加载偏好；达到阈值时同步摘要
 → 选择本轮允许使用的 Tool Schema
 → 裁剪并组装模型输入
 → 调用模型
 → 执行 Tool，必要时再次调用模型
-→ Java 保存用户问题和最终回答；Python 由 checkpointer 保存含工具消息/摘要的 Agent state
+→ Python 检查事件后写 Redis Stream，Java 经 SSE 转发
+→ Python 调 Java 保存可见消息与状态，checkpointer 保存执行状态
+→ 后台定时任务另行提取偏好，经 Store 保存，后续请求读取
 ```
 
 后端通常需要保存：
 
 ```text
-sessionId
-用户与助手消息
+conversationId / turnId / attemptId
+用户与助手消息（包含人工提问和回复）
 当前角色
 当前孩子/班级/作业/题目
 Tool 调用记录与必要结果摘要
 当前报告或计划草案
 ```
 
-“Agent Runtime”不是一种神秘的新技术，只是对执行 Agent 循环的后端代码的统称。除了会话保存，它还负责：选择 Tool、执行 Tool、把 observation 交回模型、限制最大调用次数、处理错误和判断本轮是否结束。本方案由 Python create_agent 承担 Agent 循环，Java 保持前端唯一入口。
+以上数据分属业务表、checkpoint、文件存储和 Trace，不是全部作为普通聊天消息写入同一张表；详细职责以第 20 文档第 8 节为准。
+
+“Agent Runtime”不是一种神秘的新技术，只是对执行 Agent 循环的后端代码的统称。除了会话保存，它还负责：选择 Tool、执行 Tool、把 observation 交回模型、限制最大调用次数、处理错误和判断本轮是否结束。普通对话由 create_agent 承担循环，教案显式编排 LangGraph，Java 保持前端唯一入口。
 
 #### 12.10.2 Tool Schema 是否每次传递
 
@@ -891,145 +845,79 @@ Agent Session 应记录本次选择的角色。学生端切换“学生/家长�
 
 不能因为 Agent 在解绑前已经开始思考，就允许它继续访问孩子数据。模型会话历史也不能作为权限依据。可通过 `authVersion/bindingVersion`、短时访问令牌、解绑事件清理 Session 缓存等方式实现及时失效。
 
-### 12.13 是否给 Agent 提供写 Tool：第一版产品决策
+### 12.13 受控写操作、人工审批与历史保存
 
-#### 12.13.1 结论
+#### 12.13.1 审批机制与业务白名单分开
 
-第一版不向 Agent 开放修改标准答案、解析、题目分数、学生批改结果和触发重批等核心业务写 Tool。原因不是技术上做不到，而是这些操作已经有明确按钮和编辑页面，对话没有带来足够新增价值，却显著增加了误操作、越权、确认和审计成本。
+指定工具已使用 HumanInTheLoopMiddleware 审批，不能继续写成“确认机制尚未实现”。角色白名单决定模型能提出哪些操作，审批控制这些操作执行，不自动开放全部答案、分数或重批接口。
 
-第一版采用：
+未开放的正式数据修改继续说明既有页面。领域代码有对应能力，不等于都已注册为模型 Tool；产物也需要权限、版本和幂等控制。
 
-```text
-Agent 负责理解和分析
-→ 发现用户想修改正式数据
-→ 用文字说明应前往的现有页面和操作入口
-→ 用户自行进入现有编辑页面
-→ 在结构化表单中核对并提交
-→ 现有业务流程负责保存和重批
-→ 用户可返回 Agent 刷新分析结果
-```
-
-例如教师说“第三题标准答案不对，改成 3/4 并重新批改”，Agent 可以说明自己不能修改正式批改数据，并提示教师前往该作业的题目详情/定标编辑页面，使用已有的修改答案和重批功能。第一版不生成跳转链接或操作卡，避免为低频便利额外开发页面路由、参数传递和安全校验。
-
-#### 12.13.2 为什么现阶段不值得做
-
-1. **已有页面更高效。** 修改答案、分数和批改结果需要查看题目图片、blank、旧值和影响范围，结构化页面比聊天确认更直观；
-2. **新增价值不足。** 如果 Agent 最后仍要让用户逐项核对，节省的操作步骤有限；
-3. **错误成本高。** 修改标准答案或题目分数可能触发全班重批，风险远高于查询和生成讲评；
-4. **工程成本高。** 安全落地需要 ChangeSet、影响预览、一次性确认、乐观锁、幂等、审计、补偿和异步状态；
-5. **会扩大第一版范围。** 当前更应该验证教师分析、学生答疑、家长报告和学习计划是否真正有使用价值。
-
-只有以后出现明确证据，例如教师经常需要跨多题批量修改、现有页面操作明显低效，才重新评估“Agent 生成修改草案 + 页面确认提交”。即使到那时，模型也只负责准备修改建议，最终提交仍应通过确定性业务接口完成。
-
-#### 12.13.3 第一版保留哪些产物操作
-
-以下操作虽然会写入数据或对象存储，但写入的是 Agent 自己生成的产物，与修改正式批改数据的风险不同，可以保留：
-
-| 操作 | 是否保留 | 原因与处理 |
-| --- | --- | --- |
-| 保存讲评/备课草案 | 保留 | 只保存教师个人草案；使用 planId、version 和 ownerId |
-| 生成 DOC/PDF | 保留 | 用户明确要求后异步生成新文件版本，使用 idempotencyKey；完成后由前端提供下载按钮 |
-| 保存家长学习计划 | 保留 | 先保存家长侧草案；如果以后发布到学生任务列表，再单独设计发布确认 |
-| 修改标准答案/解析/题目分数 | 不作为 Agent Tool | 文字引导用户使用现有定标编辑页面，不做自动跳转 |
-| 修改学生批改结果/作文分数 | 不作为 Agent Tool | 文字引导用户使用现有批改详情页面，不做自动跳转 |
-| 单题或批量重批 | 不作为 Agent Tool | 由现有修改页面或重批按钮触发 |
-
-读取 Tool 与这些低风险产物操作仍需身份认证、资源级鉴权、参数边界、审计、限流和超时。导出还需要幂等和对象存储访问控制，但不必为了第一版引入完整的 ChangeSet/confirmationToken 体系。
-
-当前代码中的答案、分数、批改结果修改与重批能力继续作为现有产品功能保留，是代码能力盘点的一部分，不计入第一版 Agent Tool Catalog。
-
-#### 12.13.4 未来若重新开放核心写 Tool 的最低要求
-
-本节仅作为技术知识储备，不属于第一版范围。未来如果有真实产品需求，至少需要：
+#### 12.13.2 暂停与恢复
 
 ```text
-修改草案 ChangeSet
-修改前后快照
-影响学生/题目范围
-用户在结构化页面显式确认
-expectedVersion 防止覆盖并发修改
-idempotencyKey 防止重复提交
-提交瞬间重新鉴权
-requestId 串联数据库、MQ、算法回调与审计
-异步重批状态和失败补偿
+模型提出受控工具调用 → middleware interrupt、保存 checkpoint
+→ Python 经 Java 保存提问与 WAITING_HUMAN，发 human_required 后 ACK
+→ Java 保存用户决定并投递 resume
+→ Python 恢复同一 turn，执行获准操作或根据拒绝结果继续处理
 ```
 
-这说明“写 Tool 比读 Tool 复杂”是正确的工程知识，但不意味着 HP 为了证明 Agent 能力就必须实现它。合理的产品取舍本身比堆叠高风险 Tool 更重要。
+拒绝不是自动失败，也不能执行被拒绝动作。等待不设超时，不增加独立确认表；用消息 metadata 关联交互与 interrupt。
 
-### 12.14 Tool 阶段收敛结论与下一步
+#### 12.13.3 保存历史不等于完成任务
 
-产品与 Tool 讨论已经达到可以进入技术设计的程度，当前确定项如下：
+Python 需要保存可见消息时调用 Java 历史接口。中断保存提问及 WAITING_HUMAN，保留活动轮；正常完成时保存结果、完成任务并释放会话。
 
-1. 产品任务按钮携带服务端预定义 `actionCode`，直接进入 Workflow；任何自由文本统一进入当前角色 Agent；
-2. 第一版不建设独立意图模型、Pattern 路由、`PendingRoute` 和专用分类模型；普通跨轮目标与约束由会话消息历史承接，确需稳定复用的业务约束再结构化保存；
-3. Agent 使用高层、角色化、带资源鉴权和聚合口径的读取 Tool，不原样暴露现有 Controller；
-4. 教师、学生、家长按登录角色获得不同 Tool Set，每次 Tool 执行前校验资源权限；
-5. 修改答案、分数、批改结果和重批不做 Agent Tool，也不开发跳转，只用文字引导现有功能；
-6. 保存讲评/学习计划和生成 DOC/PDF 作为 Agent 新创造的产物能力保留；
-7. 用户修改已生成内容时，修改逻辑文档草案并生成新文件版本，不覆盖旧对象；
-8. RAG 作为后续独立的教学资源检索 Tool 接入，不混入业务统计 Tool。
+同一 turn 可有多条 USER/ASSISTANT 消息，Java 事务分配 message_index，结合 turn_no 排序；重复请求使用稳定标识幂等。业务消息、任务与 attempt 由 Java 维护，checkpoint 与偏好 Store 由 Python 直接维护。
 
-下一阶段按以下顺序设计：
+#### 12.13.4 教案直接使用 Workflow interrupt
 
-```text
-服务边界：原 Java 领域服务与新增 Python AI 服务如何协作
-→ 请求链路：按钮 Workflow、Agent Loop、会话历史与任务状态如何协作
-→ 会话模型：消息、摘要、页面上下文和保留周期
-→ Tool Registry/Executor/Facade：接口、鉴权、超时和错误协议
-→ 文件产物：草案、版本、异步渲染和对象存储
-→ 数据存储：MySQL、MongoDB、Redis 各自职责
-→ 可观测性：Trace、Prompt/Tool 日志、Token、延迟和失败率
-→ Evaluation Harness：Tool 选择、跨轮追问、权限和最终结果评测
-```
+当前草稿获批准后才处理图片、生成 Word 并上传，内容修改后重新确认。确认和导出节点分开，不要求套用工具审批中间件。
 
-基于当前代码盘点，Agent 第一阶段不需要为了“技术先进”新增数据库。现有组件基本可以承担：
+### 12.14 已确认的工程职责
 
-| 现有技术 | 初步职责 |
+| 范围 | 当前职责 |
 | --- | --- |
-| Python / FastAPI / LangChain `create_agent`（底层 LangGraph） | Agent Loop、会话上下文、Tool Executor、RAG 编排、流式输出和 AI 层权限预检；PostgreSQL checkpointer 持久化 Agent 线程状态 |
-| Java / Spring Boot（原 HP） | Domain Facade、业务聚合、权威数据访问与最终资源鉴权 |
-| MySQL | 会话/产物元数据、讲评和计划版本、任务状态、幂等记录 |
-| MongoDB | 保留原有题目详情、模型调用日志和可选 Trace；不承载本方案 checkpoint |
-| PostgreSQL | Python Agent checkpoint，包含摘要后的消息状态；框架管理基础设施表 |
-| Redis | 活跃会话缓存、短期页面上下文、分布式锁、限流和临时状态 |
-| RabbitMQ | DOC/PDF 异步生成和其他长任务通知 |
-| OSS/TOS | 版本化文件产物与限时下载地址 |
-| Prometheus | 模型调用、Agent/Workflow、Tool、Token、延迟和错误指标 |
+| 入口 | Java 权限、会话和 turn；教案模型路由及固定 Workflow，其他走角色 Agent |
+| 执行 | RabbitMQ 投递，Python Worker 执行，可靠保存后 ACK |
+| 输出 | Python 检查后写每 turn 的 Redis Stream，Java SSE 转发 |
+| 业务数据 | Java 接口维护查询、消息、turn/attempt、事务与幂等 |
+| 短期状态 | PostgreSQL checkpointer 保存消息、工具结果、摘要和 interrupt |
+| 长期偏好 | LangMem 后台归并，Python 经 MongoDBStore 直接保存，每轮加载到 Prompt |
+| 教案 | 分章生成、批准导出、嵌入 RAG 图片、Word 上传 OSS |
+| 评测 | 独立 evals、真实模型与 MockTransport、Langfuse 轨迹、规则判定，每例一次 |
+| 已知缺口 | 同步发送报错可重试回滚；Java 宕机未投递的 Outbox 自动补偿尚未实现 |
 
-需要新增的是 Agent 应用层代码与数据模型，而不是新的数据库品类。RAG 阶段再单独评估现有 Elasticsearch 和 VikingDB 是否满足教学资源的混合检索、ACL、版本和引用要求，并使用独立 Index/Collection。
+物理存储、接口和待定字段按第 20 文档保留边界，不在本文另作冲突结论。
 
 ## 13. Agent 与 RAG 的服务边界和语言选型
 
 ### 13.1 综合结论：同一个独立 Python AI 应用层
 
-结合本文的多角色 Agent 和 RAG 文档中已经确定的资料解析、Hybrid Retrieval 与评测需求，推荐新增独立的 `hp-ai-assistant-service`，在同一个 Python 仓库中同时承载在线 Agent 与教学文档 RAG；原 Java HP 继续作为业务事实和批改 Workflow 的领域服务，ChatBI 继续作为确定性学情分析服务。
+Agent 与教学 RAG 位于独立 Python AI 应用层，共享模型、检索、检查与评测。Java 保持业务事实、权限、任务和历史职责，ChatBI 提供确定性统计；执行与输出使用 RabbitMQ 和 Redis Stream。
 
 这修正了此前“新增独立 Java Agent 服务”的单独判断。只看 Agent Tool Calling，Java 完全可以完成；但把完整 RAG 需求纳入后，若在线 Agent 使用 Java、RAG 又使用 Python，会形成额外的 Java Agent → Python RAG 网络层，并重复模型网关、会话、Trace、Schema 和错误协议。Agent 本来就需要把 Domain Tools、Document Retriever 和 Question Retriever 组合进同一份 ContextPack，同一个 Python AI 应用层更简单。
 
-### 13.2 推荐部署形态
+### 13.2 当前部署与消息链路
 
 ```text
 教师端 / 学生端
-→ HP Java API Gateway
-   ├── 登录态、角色和请求校验
-   ├── 对话接口：创建 SseEmitter 并立即返回
-   └── 有界后台线程池：调用 Python AI API 并读取其模型流
-       ├── 下游 SSE 可写时，通过 SseEmitter 推送文本
-       ├── 下游断开时，记录发送异常并继续读取上游流
-       └── 模型完成后，保存完整问答
+→ Java API：鉴权、保存用户问题和 turn
+→ RabbitMQ：投递，Python 手动 ACK
+→ Python Worker：create_agent / 显式教案 Workflow
+→ 每 turn 的 Redis Stream
+→ 任意健康 Java Pod 的 SseEmitter
+→ 前端
 
-后台线程 → hp-ai-assistant-api（Python / FastAPI）
-   ├── LangChain create_agent / AgentProfile + PostgreSQL checkpointer
-   ├── Tool Registry / Policy Guard / Context Builder
-   ├── Model Gateway / Document Retriever / Reranker
-   ├── Teaching Plan / Artifact API / Trace / Evaluation Hooks
-   └── HP Domain Facade API、ChatBI、题库和教学资料索引
-
-同一 Python 仓库中的 ingestion-worker
-→ PDF/Word/图片解析、OCR、分块、Embedding、索引、版本切换
+Python → Java 内部接口：业务查询、状态报告、历史保存
+Python → PostgreSQL checkpointer：框架状态
+Python → MongoDBStore：长期偏好
+独立 ingestion worker：文档解析、OCR、分块、Embedding 与索引
 ```
 
-Java API 对前端持有 SSE 连接；Java 后台线程单独消费 Python 返回的模型流。`emitter.send` 因客户端断开而失败时，异常不得终止上游流的读取，也不得取消 Python 请求；线程继续收齐模型输出并保存最终问答。Python `api` 与 `ingestion-worker` 共用代码仓库和数据模型，但作为两个进程/部署单元运行；在线 API 不执行耗时的批量解析和向量化，ingestion worker 不承载用户对话。
+Java SSE 读取器不持有唯一生成上下文，也不从 Python HTTP 连接收齐全文后保存。Java 重启时 Worker 继续执行，其他 Pod 根据游标续读。
+
+FastAPI 承载需要 HTTP 的内部辅助、交互查询与 RAG 接口；对话由 RabbitMQ 消费入口启动，不以持续 HTTP 模型流维持任务。
 
 ### 13.3 原 Java 领域与分析服务继续负责什么
 
@@ -1056,7 +944,7 @@ ChatBI 继续负责：
 - 正确率、得分率、知识点、错因、排名等确定性聚合口径；
 - 既有建议生成和 PDF/Excel 报表能力。
 
-Python 服务不能直连 HP/ChatBI 的业务表后绕过领域规则，而应调用为 Agent 封装的只读 Facade API。`AuthContext` 随内部请求传递，Python 侧先做 Tool 白名单和参数校验，Java 领域侧仍做最终资源鉴权。
+Python 查询或修改业务数据、任务和历史均走受控 Java 接口，Java 做最终资源鉴权。checkpointer 维护框架表，MongoDBStore 维护偏好集合；这两类 AI 状态直接访问不代表放开业务库直连。
 
 ### 13.4 为什么这里选择 Python
 
@@ -1067,49 +955,34 @@ Python 服务不能直连 HP/ChatBI 的业务表后绕过领域规则，而应�
 3. LangChain `create_agent` 提供高层 Agent Loop，底层使用 LangGraph runtime；PostgreSQL saver 持久化 Agent state/checkpoint，应用层仍负责会话/turn 业务记录、任务触发、重试和幂等；
 4. 原 Java 8/Spring Boot 2.3 栈过旧，不适合直接引入当前现代 Java Agent 框架；
 5. Python 服务与原 HP 通过稳定 Facade API 解耦，不要求升级核心批改链路；
-6. RunHub 可以真实实现同一套 Python Agent/RAG Harness，HP 与 RunHub 只替换 Domain Tool 和 Retriever Adapter。
+6. 稳定的领域工具和检索适配接口使应用层与原业务系统解耦，模型及检索能力可以独立测试。
 
 如果公司只有 Agent、没有 RAG/文档处理，而且 Java 服务已经升级到 Java 17 和现代 Spring Boot，那么使用 Spring AI 的独立 Java 服务同样合理。这里选择 Python 是基于 HP 已确认的完整需求，不应表达成“企业 Agent 一定使用 Python”。
 
 ### 13.5 技术栈分层
 
-建议技术栈与 RAG 文档保持一致：
+| 层 | 组件及职责 |
+| --- | --- |
+| 对外服务 | Java / Spring Boot、SseEmitter、业务事务、资源鉴权 |
+| 执行投递 | RabbitMQ，首次任务与 resume 区分 |
+| Python 应用 | FastAPI、Pydantic、create_agent、显式 LangGraph Workflow |
+| 输出与控制 | 每 turn 的 Redis Stream，全 Worker 共用 Pub/Sub 终止频道 |
+| 短期状态 | PostgreSQL checkpointer、SummarizationMiddleware |
+| 长期偏好 | LangMem、MongoDBStore |
+| 文件 | OSS、Pandoc / pypandoc、参考 Word 样式、RAG 图片 |
+| 观测评测 | Langfuse、独立 evals、httpx.MockTransport、规则断言 |
 
-```text
-Python 3.12
-FastAPI + Pydantic v2
-LangChain `create_agent`（底层 LangGraph runtime）
-PostgreSQL checkpoint integration（`langgraph-checkpoint-postgres`）
-SQLAlchemy 2 + Alembic
-Redis
-RabbitMQ + Celery
-S3 / MinIO / TOS
-OpenTelemetry + Langfuse
-pytest + 自定义 Evaluation Harness
-```
-
-存储和检索适配按落地环境区分：
-
-| 环境 | 关系数据库 | 文档向量/Hybrid 检索 | 原因 |
-| --- | --- | --- | --- |
-| 原公司 HP 的合理演进 | Java 管理业务历史；Python 新增 PostgreSQL checkpoint，原 MySQL/MongoDB 继续既有职责 | 验证现有 VikingDB 后新建独立教学文档 Collection | 新增 PostgreSQL 承载 Agent 状态，不迁移原业务数据 |
-| RunHub 可运行参考实现 | 复用现有 Supabase PostgreSQL | `pgvector + PostgreSQL keyword/全文检索 + RRF` | 资料规模尚小，减少新基础设施；先验证检索质量，再决定是否引入独立向量库 |
-
-两边保持相同的 `DocumentRetriever`、Tool Schema、ContextPack、权限字段、Trace 和评测方法，底层通过 `VikingDocumentRetriever` 或 `PgVectorDocumentRetriever` 适配。Milvus 保留为未来数据规模或检索性能证明有需要时的替换实现，不作为 RunHub 一期必选组件。
+不把 Celery、其他项目的 ORM 或存储方式写成慧批必需组件。RAG 的索引与重排细节见第 06 文档，与 Agent 链路冲突时以第 20 文档为准。
 
 ### 13.6 面试中的准确表达
 
-> HP 的核心批改系统是 Java 8/Spring Boot 2.3，继续负责业务事实、权限和可靠的异步批改 Workflow。新增能力包含多角色 Agent、教学文档解析、Embedding、Hybrid Retrieval、Reranker 和 Evaluation，因此新增独立 Python AI 应用层，在同一仓库中使用 FastAPI、LangChain `create_agent`（底层 LangGraph runtime）承载在线 Agent 和 RAG，并拆分 API 与 ingestion worker 两个部署单元。Agent 使用 PostgreSQL checkpointer；会话与单轮请求分别由 `conversation_id` 和 `turn_id` 标识，推荐 `thread_id = conversation_id`，见第 16.5 节。前端对话仍进入 Java API，由 Java Controller 创建并返回 `SseEmitter`，有界后台线程调用 Python AI API、读取模型流并转发给前端；下游断开时后台继续读取上游流并保存完整问答。checkpoint 提供持久化状态，但进程重启后的任务发现、重触发和幂等仍由应用层负责。Python Agent 通过受控 Facade 调用原 Java 领域服务，不直连业务库。RunHub 再真实实现相同接口和 Harness，一期复用 Supabase PostgreSQL/pgvector，对应 HP 侧的 MySQL/VikingDB；两边替换存储适配器而不改变 Agent、Retriever 和评测协议。
+> 慧批多角色 Agent 已上线。Java 负责入口、权限和业务状态，通过 RabbitMQ 投递 Python Worker；普通对话使用 create_agent，教案使用显式 LangGraph Workflow。检查后的事件写每 turn 的 Redis Stream，由 Java SSE 转发，Java 重启后其他 Pod 可续读。Python 经 Java 接口保存业务历史及状态，checkpoint 支持执行恢复，MongoDBStore 保存长期偏好。人工交互使用 interrupt/resume，终止采用统一 Pub/Sub。Python 依靠未 ACK 重投和 checkpoint 恢复，Java 配置 20 秒关闭阶段等待。Java 创建任务后、投递前宕机的自动补偿尚未实现，Outbox 是后续优化。
 
-### 13.7 RunHub 真实代码交叉验证
+### 13.7 业务数据与 AI 状态边界
 
-已只读核对 `E:\run\runhub`：当前是 Java 21、Spring Boot 3.5.9、Maven 多模块、MyBatis 和 Supabase PostgreSQL，包含 `identity`、`race`、`zuicool`、`notification`、`common` 与 `api` 模块；`zuicool` 已有文章正文解析、OCR/LLM 结构化提取和确定性资讯更新 Workflow。这说明新的 Agent/RAG 不是从零构造业务，而是要复用现有赛事、用户赛事、评分和文章能力。
+会话、turn、message、attempt 的结构和职责见第 20 文档第 8 节，不再整体描述成后续设计；具体物理存储和该文档保留的待定项不在此另行定稿。
 
-RunHub 的合理落地形态是：在同一个代码仓库中新增一个可独立部署的 Python AI 子项目，同时承载 Agent 与 RAG 的在线编排，并拆分 API/ingestion worker 进程；现有 Java 应用继续作为赛事与用户领域服务。Python 服务不直接绕过 Java 读取或修改赛事核心表，Domain Tool 通过受控内部 API 获取事实；AI 自有的知识文档、chunk、会话、trace 和产物元数据可以复用现有 PostgreSQL。这样既保留 Java 项目价值，又让 RunHub 真正积累 Python Agent/RAG 的实现经验。
-
-这既符合 Agent/RAG 的主流 Python 工具链，也保留了 Java 业务系统的职责边界；不能把尚未在 HP 上实施的演进设计表述成已上线成果。
-
-预约类开源项目的代码级对照、Agent/Workflow 边界和 HP 迁移清单见 [09-smart-appointment参考项目Agent分析与HP迁移.md](09-smart-appointment参考项目Agent分析与HP迁移.md)。该项目可作为 Tool Calling、槽位状态和 Retriever 的入门样本，但其前置分类器、全局内存会话和简单 FAISS RAG 不进入 HP 目标方案。
+其他项目与开源 Harness 仅供学习，不作为慧批功能是否上线、使用何种消息协议的依据。
 
 ## 14. “直接套开源 Agent”与自研业务 Agent的边界
 
@@ -1186,7 +1059,7 @@ DOC/PDF 产物
 Trace、数据脱敏、Evaluation
 ```
 
-而且 Pi 是 TypeScript Coding Agent，默认围绕工作目录、文件、Shell 和开发者单用户使用；HP 是 Python/Java、多租户、敏感学生数据和受限只读 Tool。两者的产品假设差异过大。
+Pi 的编程工具与工作目录模型不是慧批的教育产品边界；慧批还需要多角色数据域、受控业务工具、人工交互与既有任务系统。这一比较仅解释选型，不代表当前项目实际部署了 Pi。
 
 ### 14.5 什么时候套现成 Agent 最合适
 
@@ -1198,27 +1071,17 @@ Trace、数据脱敏、Evaluation
 | 面向家长/学生的学情与讲题助手 | 使用领域 Agent 应用层 + 框架 Runtime | 权限、事实口径、引用、产品交互均高度定制 |
 | 明确参数的周报、入库、文档解析任务 | 确定性 Workflow | 没有必要引入 Agent 或套壳 |
 
-### 14.6 LangChain 与 LangGraph 是否重复
-
-它们不是必须同时完整使用；本方案使用 LangChain 高层 Agent API，并接受其底层 LangGraph runtime，但不手写图：
+### 14.6 LangChain 与 LangGraph 的分工
 
 ```text
-LangChain Core
-  模型客户端、Message、Tool Schema、Retriever 适配
-
-LangGraph（由 create_agent 底层使用）
-  State、节点/边、checkpoint、interrupt 编排 Runtime；HP 不手写 StateGraph
+create_agent：普通对话的模型 / Tool / Observation 循环
+显式 LangGraph：固定教案节点、分章节执行、确认与导出
+共同能力：checkpoint、interrupt / Command(resume=...)、状态与事件
 ```
 
-HP/RunHub 不需要为了技术标签引入完整 LangChain 生态。精简方案是：
+不能把“普通 Agent 不必手写图”扩大为整个项目不定义节点和边。conversationId 对应 thread_id，turnId 按第 20 文档作为 run_id 传入；人工回复恢复原 turn，结束后的新问题才新建 turn。
 
-```text
-FastAPI + Pydantic
-LangChain create_agent + PostgreSQL checkpointer
-自研 HP/RunHub 的 Conversation Service、Domain Tool、权限、任务调度与 Evaluation
-```
-
-多轮对话本身不要求 checkpoint。用户补充信息时，以新的 `turn_id` 发起请求，并由 Python 恢复同一 thread 的 Agent state。项目选择 PostgreSQL checkpointer 是为了持久化 Agent 执行状态；它不会自动恢复重启前的后台任务。推荐 `thread_id = conversation_id`，同一聊天保持稳定；单轮执行另用 run_id。已确认的在线流式方案由 Java API 创建并返回 `SseEmitter`，将调用 Python AI 服务和消费模型流的工作放入 Java 有界后台线程池。前端断开时，捕获下游 `emitter.send` 异常但继续读取上游 Python 流，直至模型完成并保存最终回答；这仍不包含进程重启后的自动任务发现/重触发，也不补发断线期间错过的 token。
+checkpoint 保存进度，RabbitMQ 提供重投机会，Stream 提供回放，SSE 面向前端传输。短期摘要和长期偏好分别在 checkpoint 与 Store，观测轨迹在 Langfuse。
 
 ### 14.7 HP 的架构判断
 
@@ -1312,7 +1175,7 @@ Harness 文档：<https://pydantic.dev/docs/ai/harness/>
 
 官方仓库：<https://github.com/langchain-ai/deepagents>
 
-它提供规划、文件系统、子 Agent、长期 Memory，并基于 LangGraph 获得持久执行、流式事件和 Human-in-the-loop。它比 HP 第一版需要的能力更重，适合拆解学习 Harness，不建议把完整 Deep Agent 直接作为家长/学生 Agent。
+它提供规划、文件系统、子 Agent、长期 Memory，并基于 LangGraph 获得持久执行、流式事件和 Human-in-the-loop。这里用作 Harness 学习参考，不代表慧批采用了完整 Deep Agent 产品。
 
 #### C. OpenHands Software Agent SDK：Python 的完整 Coding Agent 参考
 
@@ -1332,399 +1195,236 @@ Harness 文档：<https://pydantic.dev/docs/ai/harness/>
 
 官方仓库：<https://github.com/langchain-ai/langgraph>
 
-LangGraph 提供显式 State、节点/边、checkpoint、interrupt、恢复与事件流。HP 使用 LangChain `create_agent`，因此底层会使用 LangGraph runtime 和 PostgreSQL checkpoint saver；业务代码不直接编排节点和边。普通追问仍以新 turn 结束本轮；服务重启后的任务发现与重触发由应用层任务状态和 worker/队列实现。
+LangGraph 提供状态、节点/边、checkpoint、中断恢复和事件。普通对话由 create_agent 构造，教案显式编排；追问和审批 interrupt 后恢复原 turn，Worker 故障由 RabbitMQ 重投，再决定恢复、补保存或 ACK。
 
-### 15.4 当前学习与落地顺序
+### 15.4 学习参考与当前落地路线
 
 ```text
 学习 Harness 组成：Pydantic AI Harness
         ↓
 理解消息历史、Context、Memory 与评测
         ↓
-HP/RunHub 实现：FastAPI + Pydantic + LangChain create_agent + PostgreSQL checkpointer
+慧批实现：create_agent / 显式教案 LangGraph + checkpointer
         ↓
-Java/ChatBI 通过 Domain Facade 提供只读业务 Tool
+Java/ChatBI 通过受控接口提供业务能力；RabbitMQ 与 Stream 连接执行及输出
 ```
 
-第一版不要同时把 Pydantic AI、Deep Agents、LangGraph 全部引入同一个项目。当前建议是：
+学习材料不等于部署组件；当前分工如下：
 
 - **Pydantic AI Harness 用作源码和架构参考**；
-- **HP/RunHub 使用 LangChain `create_agent` 与 PostgreSQL checkpointer；不手写 LangGraph 图，任务调度与幂等由应用层实现**；
+- **慧批普通对话使用 create_agent，教案显式编排 LangGraph；共享 checkpointer、既有消息链路及幂等规则**；
 - **HP 的角色权限、业务 Tool、Context Builder、RAG Evidence 和 Evaluation 由项目自己实现**。
 
-## 16. FastAPI、Pydantic、LangChain Agent 与 LangGraph runtime 的职责边界
+## 16. 已上线执行架构与框架职责
 
-### 16.1 先看各层在一条请求链路中的位置
+本节按 [第 20 文档](20-Agent消息链路与故障恢复架构.md) 整理，替换旧的“Java 后台线程消费 Python HTTP 模型流”方案。详细表结构、状态和可靠性边界不在本文另行定义。
 
-```text
-教师/学生端小程序
-        ↓ HTTP/SSE
-HP Java Gateway / 登录体系
-        ↓ 携带 userId、role、token、requestId
-Java Controller：创建并返回 SseEmitter
-        ↓
-有界后台线程池：调用 Python AI API，并持续读取其模型流
-        ↓
-FastAPI：Python AI 服务的内部网络入口
-        ↓
-Pydantic：校验 Java 传来的请求、AuthContext 和上下文数据
-        ↓
-LangChain `create_agent`（底层 LangGraph runtime）：模型决策、执行获准 Tool、返回 Observation，直到回答或追问
-        ↓ Tool Call
-HP/ChatBI Domain Facade：重新鉴权并查询真实业务数据
-        ↓
-MySQL / MongoDB / Elasticsearch / VikingDB
-
-Python 模型流 → Java 后台线程
-        ├─ emitter 可写：通过 SseEmitter 推送文本片段
-        └─ 前端已断开：继续消费模型流，收齐后保存最终问答
-```
-
-这几层各自负责不同边界：
-
-| 组件 | 一句话职责 | 在 HP 中的角色 |
-| --- | --- | --- |
-| Java Controller + SseEmitter | 接收前端请求并返回 SSE | 面向用户的 API 与流式响应层 |
-| FastAPI | 接收 Java 发来的内部 AI 请求并返回模型流 | Python AI 服务的内部 API 层 |
-| Pydantic | 定义、校验、序列化数据 | 内部请求 DTO、AuthContext、Tool Schema |
-| Java 后台线程池 | 调用 Python、消费上游模型流、推送 SSE、保存最终问答 | 与前端连接解耦的本轮执行器 |
-| Java Conversation Service | 加载会话消息、构造传给 Python 的上下文、保存用户输入和最终回答 | 会话持久化 |
-| LangChain `create_agent` + LangGraph runtime | 标准 Agent Loop、状态与 checkpoint；业务代码不手写节点/边 | Agent Runtime |
-
-### 16.2 FastAPI：Python AI 服务的内部 Web 外壳
-
-FastAPI 可以类比 Spring Boot 中的 `Controller + 参数绑定 + 一部分 Filter/Interceptor + OpenAPI`。
-
-它面向 Java AI 调用层，不直接承担小程序的外层 SSE 连接。HP 中可由它提供：
+### 16.1 一条正常请求的链路
 
 ```text
-POST /internal/agent/stream                   返回模型流供 Java 消费
-POST /api/workflows/learning-report
-POST /api/knowledge/documents                 RAG 资料入库
-GET  /health
+前端提交问题
+→ Java 校验身份、会话归属及单会话并发
+→ 保存 USER 消息、创建 turn，投递 RabbitMQ
+→ Python Worker 消费，暂不 ACK
+→ 登记执行、检查任务、恢复 checkpoint、加载有效偏好
+→ 模型路由：教案 Workflow / 当前角色 create_agent
+→ 模型与工具执行，在执行边界保存状态
+→ Python 检查用户可见文本，写每 turn 的 Redis Stream
+→ Java 独立读取 Stream，SseEmitter 转发
+→ Python 调 Java 保存最终消息与对应状态
+→ 保存成功后发布 done，ACK
 ```
 
-主要职责：
+人工中断时保存提问与 WAITING_HUMAN，再结束当前执行并 ACK，不把它当作任务完成。Java 保存回复后投递 resume，任意 Worker 恢复同一 turn。
 
-- 接收 Java API 后台线程发来的内部 HTTP 请求；
-- 接收并校验 Java 传入的 requestId、conversationId、turnId、AuthContext 和本轮上下文；
-- 通过依赖注入构造数据库连接、模型客户端和 AuthContext；
-- 做请求级认证、限流、异常转换和日志关联；
-- 将模型输出以流式响应返回给 Java；Java 再通过 `SseEmitter` 推送给前端；
-- 自动生成 OpenAPI/Swagger 文档，便于 Java 与前端联调；
-- 承载健康检查和服务部署入口。
+### 16.2 Java、FastAPI 与 Worker 的职责
 
-FastAPI 不负责：
+| 组件 | 职责 |
+| --- | --- |
+| Java 对外 API | 身份、会话归属、并发控制，首次提交、人工回复与主动终止 |
+| Java SseEmitter 读取器 | 读取共享输出、按游标续读，不持有唯一生成上下文 |
+| Java 内部接口 | 业务查询、历史保存、turn/attempt 状态、事务与幂等 |
+| Python Worker | 消费 RabbitMQ、执行或恢复、内容检查、状态与结果报告 |
+| FastAPI | 需要 HTTP 的内部辅助、交互查询和 RAG API，不靠 HTTP 模型流维持任务 |
+| Pydantic | 请求、身份上下文、工具参数、结构化结果及事件契约 |
+| LangGraph / create_agent | 模型工具循环或固定节点流程、checkpoint、中断恢复 |
+| LangMem / MongoDBStore | 后台归并偏好和在线加载，不直接修改业务历史 |
 
-- 决定 Agent 调用哪个 Tool；
-- 管理复杂 Agent State；
-- 自动保存对话；
-- 替代 HP Java 服务的资源级鉴权；
-- 实现 RAG 检索逻辑。
+Java SSE 断开不取消 Worker。Python 查询、修改业务数据均走 Java；checkpointer 与 Store 由 Python 直接访问各自存储。
 
-### 16.3 Pydantic：数据契约和边界校验
+### 16.3 Pydantic 与消息类型
 
-这里的 Pydantic 是数据校验库，不是 Pydantic AI Agent 框架。FastAPI 本身也用 Pydantic 处理请求和响应。
+Pydantic 是校验库，不是 Pydantic AI Agent 框架。它约束 conversationId、turnId、消息类型、工具参数、候选选项和文件引用，不能替代资源归属鉴权。
 
-在 HP 中建议定义以下模型：
-
-```python
-class AuthContext(BaseModel):
-    user_id: str
-    role: Literal["teacher", "student", "parent"]
-    tenant_id: str
-    child_id: str | None = None
-
-class ChatRequest(BaseModel):
-    conversation_id: str
-    turn_id: str
-    message: str
-    entry_context: dict | None = None
-
-class HomeworkAnalysisInput(BaseModel):
-    homework_ids: list[str]
-    subject: str | None = None
-    start_date: date | None = None
-    end_date: date | None = None
-
-class Citation(BaseModel):
-    document_id: str
-    title: str
-    page: int | None = None
-    chunk_id: str
-```
-
-主要职责：
-
-- 校验前端和 Java 传入的字段类型、必填项和取值范围；
-- 为每个 Tool 生成清晰、稳定的 JSON Schema；
-- 校验模型返回的结构化输出，避免自由文本直接进入业务逻辑；
-- 定义 AgentState 中允许保存的字段；
-- 将 Python 对象可靠地序列化成 JSON、数据库记录或事件；
-- 防止 Tool 因参数格式错误而查询错误范围的数据。
-
-Pydantic 能保证“`student_id` 是字符串、时间范围合法、role 只能取三个值”，但不能保证“当前家长有权访问这个 student_id”。后者必须由业务鉴权完成。
-
-### 16.4 LangChain `create_agent`：使用高层 Agent API
-
-HP 使用 LangChain 的 `create_agent` 构造 Agent。`create_agent` 提供模型决策、Tool 调用和继续生成的标准循环，底层由 LangGraph runtime 执行；应用代码直接配置模型、Tools、提示词和 checkpointer，不手写 `StateGraph`、节点或边。
-
-```python
-agent = create_agent(
-    model=model,
-    tools=tools,
-    system_prompt=system_prompt,
-    checkpointer=checkpointer,
-)
-```
-
-LangChain 统一 Message、模型调用、Tool Schema、Tool Calling 和结构化输出接口。模型提出 Tool Call 后仍由 Python 服务端执行获准的函数；HP 业务权限、Controller 逻辑和领域数据聚合由 Java/应用层负责。
-
-### 16.5 会话、运行、消息与 checkpoint 的标识
-
-- `conversation_id`：Java 产品层整段聊天的稳定标识。
-- `thread_id`：LangGraph 状态分区键；推荐 `thread_id = conversation_id`，租户隔离时可加命名空间并保留映射。
-- `run_id`：一次 Agent 执行，每轮新建，用于追踪、幂等、取消和 SSE 关联。
-- `turn_id`：原文中的单轮业务标识；如保留，需与 run_id 明确关联，不能替代 thread_id。
-- `message_id`：一条用户消息或最终助手消息的唯一标识；一次 run 可有多条内部消息。
-- `checkpoint_id`：同一 thread 下某次状态快照的标识。
-
-Java 保存会话元数据、用户问题与最终回答，负责历史查询和展示；具体业务表字段、物理存储与落库时机待定。Python 使用 PostgreSQL checkpointer 保存 messages、工具消息、中间状态及摘要后的 state。两边用途不同，写入通常不是跨库原子事务，需通过关联键、幂等和补偿保证最终一致。
-
-### 16.6 PostgreSQL checkpoint、同步滚动摘要与 SSE
-
-Python 使用 `create_agent` 和 `SummarizationMiddleware`，配置 PostgreSQL checkpointer。middleware 在模型调用前检查上下文，达到阈值时同步摘要旧消息并保留近期窗口，然后继续本轮模型/工具执行。摘要更新 Agent state，再由 checkpointer 持久化；不另建业务摘要表。摘要发生时经 Python → Java → 前端 SSE 显示“正在压缩上下文”，接受首字延迟增加。
-
-后续轮次恢复同一 thread 的摘要后 state，只追加本轮输入，不默认回查 Java 全量历史。再次压缩按旧摘要与当前需要压缩的消息滚动推进。摘要不可逆，必要时从 Java 业务历史按需查原文；导入/重建状态需另行实现。
-
-以下仅为配置示意，版本、模型与参数必须在实现时核实：
-
-```python
-from langchain.agents import create_agent
-from langchain.agents.middleware import SummarizationMiddleware
-from langgraph.checkpoint.postgres import PostgresSaver
-
-with PostgresSaver.from_conn_string(POSTGRES_URI) as checkpointer:
-    # 初始化/迁移时执行，生产部署按锁定版本管理 schema。
-    checkpointer.setup()
-    agent = create_agent(
-        model=model,
-        tools=tools,
-        system_prompt=system_prompt,
-        middleware=[SummarizationMiddleware(
-            model=summary_model,
-            trigger=("fraction", 0.7),  # 候选示例，非已定参数
-            keep=("messages", 20),    # 消息数，不等于 20 轮
-        )],
-        checkpointer=checkpointer,
-    )
-    result = agent.invoke(
-        {"messages": [{"role": "user", "content": current_input}]},
-        config={"configurable": {"thread_id": conversation_id}},
-    )
-```
-
-60%/70%、保留消息数、token_counter 与 trim_tokens_to_summarize 均待压测和版本核对；token 预算还需预留 system prompt、工具 schema 与生成空间。摘要输入裁剪上限不等于近期消息保留窗口。工具调用与结果应成对安全处理。摘要状态事件需应用层接入，不能假设 middleware 自动生成 SSE。
-
-同一 thread 的运行需要跨实例协调，不能假设 checkpointer 自动串行。排队/拒绝策略、锁或队列、租约、超时、取消和幂等仍待设计。摘要失败、checkpoint 写入失败、Java 最终回答写入失败需要可识别错误与补偿；禁止把摘要失败当成功。checkpoint 不自动发现并重触发未完成任务，也不自动重放 token。
-
-前端请求到达 Java API 后，Controller 创建 `SseEmitter`，提交生成任务到有界后台线程池，并立即返回 emitter。后台线程调用 Python AI API 的流式接口，逐段读取模型输出；前端连接正常时，通过 `emitter.send` 转发片段，同时在内存中累计完整回答。前端断开导致 `emitter.send` 抛异常时，只记录/吞掉下游发送错误，后台线程继续读取 Python 上游流，模型完成后保存最终回答。
-
-#### 已确认的 SSE 流式生成方式
-
-```text
-前端 → Java Controller
-          ├─ 创建 SseEmitter 并返回
-          └─ 后台线程 → Python 流式 API → 模型
-                 ├─ emitter.send 成功：继续向前端推送
-                 └─ emitter.send 失败：停止推送，但继续读完整上游流并保存回答
-```
-
-这只保证 Java 实例存活期间，前端断开不会取消该轮生成；checkpoint 不会持久化每个 SSE token，也不让已经退出的 Java 后台线程自动存活。因此，客户端重连到其他实例后，可以在生成完成后通过 `turn_id` 读取已保存的完整回答。若要求进程重启后恢复未完成 turn，应用需依据任务表/队列重新触发 Agent，并使用该未完成任务所属的 `thread_id` 读取 checkpoint；若要求重连后补发已经错过的 token，还需另建共享事件存储和按序补发机制。当前 SSE 方案不要求 token 补发。
-
-如果需要后台任务在进程重启后重试，应用层可以维护轻量任务记录：
+首次任务与补充信息恢复消息示例：
 
 ```json
-{
-  "task_id": "T123",
-  "conversation_id": "C456",
-  "turn_id": "U789",
-  "status": "running",
-  "attempt": 1,
-  "started_at": "...",
-  "last_heartbeat_at": "...",
-  "result_ref": null,
-  "error_code": null
+{"type":"start","conversationId":"c1","turnId":"t1","input":"分析张三的作业"}
+```
+
+```json
+{"type":"resume","kind":"clarification","conversationId":"c1","turnId":"t1","interruptId":"i1","reply":{"student_id":"S2"}}
+```
+
+可信用户、角色与学校由后端注入。补充信息 reply 与审批中间件 approve/reject decisions 的格式不同，Python 按交互类型映射对应中断。
+
+### 16.4 create_agent 与显式 Workflow
+
+普通对话通过 create_agent 配置模型、业务工具、ask_user、提示词和持久化 checkpointer；摘要使用 SummarizationMiddleware，指定工具审批使用 HumanInTheLoopMiddleware。模型根据结果组织追问，ask_user 内部调用 interrupt。
+
+教案显式定义 LangGraph 节点和条件边，固定执行查询、大纲、分章生成、检查、预览、批准和导出。确认节点直接 interrupt，不要求将固定步骤全部包装成模型工具。Workflow 步骤限制与普通 Agent 最大 20 轮分别配置。
+
+### 16.5 conversation、turn、消息与 checkpoint 标识
+
+| 标识 | 当前含义 |
+| --- | --- |
+| conversationId | Java 产品会话，整段聊天保持稳定 |
+| thread_id | 对应 conversationId 的 LangGraph 状态分区 |
+| turnId | 一次业务任务；重连、人工回复不新建 |
+| run_id | 按第 20 文档参考 Aegra 的配置方式传入 turnId |
+| attemptId | Worker 某次执行尝试，不等于业务轮次 |
+| message_id / message_index | 产品消息标识和本轮顺序，同一 turn 可有多条 USER/ASSISTANT 消息 |
+| checkpoint_id | 执行快照，不等于业务消息或 SSE 事件 |
+| Redis entry ID | SSE id 和续读游标，每条前端连接各自维护 |
+
+运行配置示意：
+
+```python
+config = {
+    "configurable": {
+        "thread_id": conversation_id,
+        "run_id": turn_id,
+    }
 }
 ```
 
-状态约定：
+checkpoint metadata 中如何读取当前 turn 关联需按锁定版本验证，不能把任意最新助手消息当成本轮结果。Java 业务保存与 Python checkpoint 不是跨库原子事务，以关联、幂等和恢复协调。
 
-- `pending`：任务已创建，等待 worker；
-- `running`：worker 正在执行，配合心跳或租约识别超时任务；
-- `completed`：结果已持久化；
-- `failed`：执行失败，等待重试或人工处理。
+### 16.6 短期摘要与长期偏好
 
-服务重启后由 worker 启动扫描、队列重新投递或定时扫描超时任务，再使用任务记录中关联的 `thread_id` 读取 checkpoint 并重触发该 turn。若任务状态表和 checkpoint 更新时序不一致，应用需处理重复触发或恢复到最近完成步骤；只读查询可按策略重复执行，产物创建等写操作必须使用 `turn_id` 等幂等键。定时扫描不是必需条件：如果只需用户回来时续做，可在下一次请求中检查任务状态；如果用户离线后也必须完成，则需要后台 worker 和可靠触发机制。
+短期记忆位于当前 thread 的 state。SummarizationMiddleware 达到阈值后摘要旧消息、保留近期窗口，checkpointer 保存更新后的状态。后续输入不默认回查 Java 全量历史，不把摘要阈值和保留数示例当作已定参数。
 
-Java 与 Python 分别保存业务历史和 PostgreSQL Agent checkpoint：产品消息保存用户输入与最终回答；checkpointer 按 Agent 执行步骤保存恢复所需的状态。checkpoint 不等于完整的 token 事件流或业务任务调度。若需要后台续跑，还需保存任务状态并实现 worker/队列触发；若需要更细排障，再结合 Trace：
+长期偏好由 LangMem 从按会话游标读取的新增业务消息及有界前文中提取，并结合旧偏好归并，经 MongoDBStore 保存，见 16.13。每轮读取偏好加入 Prompt，不等于每轮额外调用模型提取。压缩进度事件需应用层写入共享 Stream；普通模型等待不额外发送心跳或假进度。
 
-| 数据 | 建议保存位置 |
+### 16.7 SSE 重连与再次进入
+
+```text
+连续 60 秒无有效事件 / 检测断线
+→ 关闭旧连接，只自动重连一次
+→ 任意 Java Pod 复用 turnId 和最后已处理事件 ID 续读
+→ 第二次也超时：显示“系统繁忙请稍后重试”，关闭连接
+→ Python 继续生成、检查与保存
+```
+
+繁忙提示不写助手历史、不改变状态、不取消后台。重新进入时：完成则读业务历史；等待人工输入则恢复卡片；执行中有内容与对应游标就续读，否则从 Stream 起点重放。不能只保留游标却丢失对应内容。
+
+Java 独立 XREAD，不因某 Pod 读过就删除事件，不要求唯一订阅者。Stream 关联 conversationId 与 turnId，最终结果保存后保留 24 小时，执行中不能提前过期。无限期 WAITING_HUMAN 的恢复也不能只依赖短期 Stream。
+
+### 16.8 Worker 恢复与业务保存
+
+RabbitMQ 手动 ACK；进程退出、连接/channel 关闭后未确认任务重投。接手者经 Java 检查状态，再读取当前 turn 的 checkpoint：
+
+- 业务已完成：不重跑模型，必要时补通知，ACK。
+- checkpoint 已有完整结果但业务未保存：完成内容处理并补保存。
+- 输入未进入 checkpoint：首次启动；否则恢复进度，未完成节点可能重跑。
+- 必须重做已部分展示的回答：写可重放的 restart，文案“刚才的回答中断了，我重新整理一下。”，页面保留旧半截后接新回答。
+
+业务历史仅保存最终有效回答，不拼接所有 Stream 版本，不保存 restart 或旧半截。处理后结果可以更新 state 并保存 checkpoint，但 checkpoint 不是逐 token 日志。
+
+Java 保存历史接口不等于任务完成接口：正常结束、中断、终止分别在事务中协调消息与状态。同一 turn 可有多条用户、助手消息，以 turn_no 和 message_index 排序，保存重试保持幂等。
+
+详细结构使用第 20 文档的 conversation、turn、message、attempt，不为当前 Worker 故障恢复增加租约心跳或 Reaper。
+
+### 16.9 内容检查与调用错误
+
+Python 按中文标点分段缓冲，检查后发布，正文链接删除。命中涉黄/涉政规则或本地检查代码报错时停止本轮回答，返回相同固定话术；已发送内容不撤回，业务历史仅保存话术。文案、末尾不足一段等未定项保持第 20 文档边界。
+
+| 情形 | 处理 |
 | --- | --- |
-| 会话标题、用户、角色、创建时间；用户输入和最终回答 | Java 管理的业务历史表，字段与物理存储待定 |
-| Agent thread 的执行状态、消息状态、工具调用边界等 checkpoint | PostgreSQL checkpoint 基础设施表，由 `langgraph-checkpoint-postgres` saver 管理 |
-| 需要后台续跑的任务状态和幂等键 | MySQL 或 MongoDB；按查询和事务需求选择，Redis 可作缓存/锁而非唯一长期来源 |
-| 工具调用、耗时、错误、重试轨迹 | 日志/Trace；保存必要参数、结果摘要或业务结果引用 |
-| 分数、作业、知识点等真实事实 | HP/ChatBI 原业务数据库 |
+| 工具网络失败、超时、429、5xx | 有限重试，耗尽后给模型安全错误，按工具必需程度决定后续 |
+| 工具 400/422 | 反馈参数错误，由模型修正，不盲目原样重试 |
+| 工具 401/403 | 不绕过权限，对必须授权的操作停止或说明无权 |
+| 工具 404 | 反馈未找到，模型可追问或调整范围 |
+| 模型可恢复网络、超时、限流、5xx | 有限重试，耗尽后结束 |
+| 模型认证等不可恢复错误 | 不盲目重复，记录并结束 |
 
-模型每次输入输出及工具输入输出不必全部作为产品消息长期保存。建议保存最终对话消息；保留 Tool 调用轨迹和必要的统计口径/结果引用以便排查与解释，并按敏感数据和保留期限要求决定是否保存完整内容。
+Agent 最大轮数 20，模型单次调用超时 5 分钟，工具各自设置超时，不设整轮最长时间。自动重试次数和退避仍按第 20 文档待定边界，写工具超时重试使用业务幂等键。
 
-### 16.7 一轮家长对话中各层如何协作
+### 16.10 主动终止
 
-家长输入：
+Java 校验权限，条件更新 CANCEL_REQUESTED，向所有 Worker 共用的 Redis Pub/Sub 频道发布 turnId。匹配 Worker 取消本地执行并确认实际停止，经 Java 保存固定提示、更新 CANCELLED、结束 attempt 和释放会话，再写终止事件并 ACK。
 
-> 帮我看看孩子最近数学学得怎么样。
+断线或超时不等于主动终止。Pub/Sub 是尽力通知，状态才是持久依据；漏通知即时兜底尚未确认。WAITING_HUMAN 时可能没有活跃 Worker，由 Java 根据状态作废交互并处理终止，不仅依靠广播。
 
-执行过程：
+固定提示原文和当前页面是否替换半截内容仍按第 20 文档保留，不擅自定稿。
 
-```text
-1. Java Controller 接收请求，校验登录身份，创建并返回 `SseEmitter`，将本轮任务提交到后台线程池。
-
-2. Java Conversation Service 校验会话归属、登记本轮输入并转发；不默认回传全部历史；Pydantic 校验 Java 后台线程发给 FastAPI 的内部请求和 AuthContext：
-   role=parent、userId=P1001、childId=S2001。
-
-3. Java 将本轮新消息、conversation_id、turn_id、页面上下文和可信 AuthContext 发给 Python Agent；同一会话复用 checkpoint 中的消息历史。
-
-4. LangChain `create_agent` 读取本次请求指定的 checkpoint thread，
-   将系统指令、应用传入的会话历史和家长允许使用的 Tool Schema 提供给模型。
-
-5. 模型发现“最近”范围不明确，先生成追问：
-   “您想看最近一周还是一个月？需要只看数学吗？”
-
-6. 助手追问作为 T1 的最终回答保存。家长回答“最近一个月，只看数学”后，
-   新请求使用新 turn_id=T2；Python 按 thread_id=C1 恢复 checkpoint，
-   再调用 get_student_homework_analysis。推荐 thread_id=conversation_id，同一会话保持稳定。
-
-7. Tool Executor 携带 AuthContext 调用 Java Domain Facade；
-   Java 再次校验 P1001 是否仍绑定 S2001，然后查询 ChatBI/HP 数据。
-
-8. Pydantic 校验 Tool 返回结构；`create_agent` 将结果写入 Agent 状态并继续模型/工具循环，
-   checkpoint saver 持久化执行状态。
-
-9. 模型基于真实数据生成结论。Python FastAPI 将模型流返回给 Java 后台线程；Java 通过 `SseEmitter` 逐段推送文本、引用和状态。
-
-10. Java 业务历史保存用户可见问答，Python PostgreSQL checkpoint 保存 Agent 执行及摘要状态。
-    若前端断开，Java 后台线程继续消费 Python 流并保存完整回答；Java 进程重启后的任务
-    发现和重新触发仍需应用层任务调度。
-```
-
-### 16.8 哪些是必选，哪些可以替换
-
-| 组件 | 第一版建议 | 可否替换 |
-| --- | --- | --- |
-| FastAPI | 保留 | 可用 Flask、Django、Litestar，但没有必要 |
-| Pydantic | 保留 | FastAPI 已深度使用它，且 Tool Schema 很适合它 |
-| LangGraph runtime | 通过 `create_agent` 间接使用 | 不手写 StateGraph；若未来需要定制状态图，可直接使用 LangGraph API |
-| LangChain | 使用 `create_agent` 与所需模型集成包 | 不需要引入全部生态组件 |
-| PostgreSQL checkpointer | 使用 `langgraph-checkpoint-postgres` | 可替换为其他实现 `BaseCheckpointSaver` 的持久化 saver |
-
-最精确的技术栈表达应调整为：
+### 16.11 一轮家长分析示例
 
 ```text
-FastAPI + Pydantic
-+ LangChain `create_agent`（底层 LangGraph runtime）
-+ PostgreSQL checkpointer（`langgraph-checkpoint-postgres`）
-+ Conversation Service + turn/task 调度 + Domain Tools + Worker
+家长：“孩子最近数学学得怎么样？”
+→ Java 创建 T1，保存问题，投递 RabbitMQ
+→ Python 恢复 C1/thread，模型发现时间范围缺失
+→ ask_user → interrupt → 保存提问及 WAITING_HUMAN，发布卡片并 ACK
+→ 家长选择“最近一个月”
+→ Java 在 T1 保存 USER 回复，投递 resume
+→ Python Command(resume=...) 继续并调用学生报告工具
+→ Java 领域接口验证绑定关系，返回统计与数据质量
+→ Python 检查回答并写 Stream，Java SSE 转发
+→ Java 事务保存最终结果、完成 T1；Python done 与 ACK
 ```
 
-如果采用 LangChain 适配方式，Python 依赖通常按需安装，而不是把所有生态组件装进来：
+用户重新进入恢复原交互，不因补充范围创建 T2；T1 真正结束后提出新的独立问题，才创建后续 turn。
+
+### 16.12 教案固定流程
 
 ```text
-fastapi
-uvicorn
-pydantic
-langchain
-langgraph-checkpoint-postgres
-模型 provider package
+首次请求模型路由
+→ 查询作业与 RAG 片段 / 图片
+→ 大纲、分章节生成、检查与保存
+→ 展示预览，interrupt 批准草稿版本
+→ 下载实际引用片段图片，解析内部素材占位
+→ Pandoc / pypandoc 生成 Word、上传 OSS
+→ Java 保存文件引用与完成结果，Python 通知并 ACK
 ```
 
-### 16.9 这些基础组件不会自动提供完整 RAG
+图片不由模型编造地址，结构化素材引用不按普通正文链接删除。修改后重新批准，导出以 turn 和版本幂等。真实 progress 不是定时心跳，长时间没有事件仍适用前端超时。详见第 20 文档第 17 节。
 
-它们可以承载 RAG 流程，但还需要另外实现或选择：
+### 16.13 定时提取长期偏好：会话游标方案
+
+现有每 10 分钟定时任务、`scan_cutoff` 和空闲会话筛选保留；新增 Java 管理的 `agent_memory_progress` 表，按 conversation 保存 `(last_turn_no, last_message_index)`。
 
 ```text
-文档解析/OCR
-→ 章节识别与 Chunk
-→ Embedding 模型
-→ Elasticsearch 与向量库索引
-→ Hybrid Retrieval
-→ Rerank
-→ ACL/组织/版权过滤
-→ Evidence Pack
-→ Citation 校验
+本次 scan_cutoff = 本次任务开始时间 - 10 分钟
+上次成功 scan_cutoff < conversation.updated_at <= 本次 scan_cutoff
 ```
 
-在 HP 中：
+排除排队、执行中、等待人工等未结束任务。Java 固定本次扫描的连续可处理上界 `scan_end`，再按 `(turn_no, message_index)` 分页读取。分页不等于模型分批：Python 按模型上下文预算滚动组装连续子批，预算包含指令、已有偏好、前文和输出预留，不能把全部分页拼成一次模型调用。优先按完整轮次分批；每批使用游标后的新增消息，允许附带旧游标前少量前文并标记为背景，不作为新证据，前文不越过当前批次上界。Python 将每批交给 LangMem，结合 MongoDBStore 中的已有偏好提取归并；不再每批将可能含旧内容或未来内容的累计滚动摘要当作新增输入。短期会话摘要仍由 SummarizationMiddleware 与 checkpointer 管理。
 
-- Agent Loop 或确定性 Workflow 按需调用检索步骤；
-- LangChain Core 可以统一 Embedding/Retriever 接口，但不是必须；
-- Pydantic 定义 Document、Chunk、Evidence、Citation 数据结构；
-- FastAPI 提供资料上传、入库、检索和问答接口；
-- Elasticsearch/VikingDB 才真正保存并召回教学资料；
-- HP 自己实现 ACL、资料版本、删除同步和引用规则。
+每批保存成功或确认无需更新后，以旧游标条件推进到该批最后一条已完整处理消息，再读取下一批，直到固定的 `scan_end`；中途失败从最近已提交游标重试，新消息留待后续扫描。单轮超过预算时可按消息边界分批；单条消息超过预算时按稳定偏移或段落拆分，记录子段进度，全部子段处理成功后才推进主消息游标，不能截断后标记为完成；若无子段持久化则保持主游标不动并整条安全重试。
 
-### 16.10 Pydantic AI 的定位与替代关系
+偏好保存成功或确认无需更新后，Python 调用 Java 进度接口，以旧游标作条件将进度推进到本次上界；失败不推进。MongoDB 写入与 Java 游标不具备跨库原子性，保存成功但推进失败时可能重放，需稳定窗口标识、幂等保护和重复检查。每批的全部分页和完整消息处理完成后才推进；拆分到消息内部时，所有子段完成后才推进该消息。初始化明确选择历史回填或仅从启用时末尾开始，不得静默漏历史。
 
-`Pydantic AI` 是 Pydantic 团队开发的 Python Agent SDK，不等于数据校验库 `Pydantic`。它在 Pydantic 类型系统上提供：
+单会话处理互斥，同一用户的多个会话依次归并。任一会话失败或仍有待处理窗口时，本批不推进成功 scan_cutoff，后续重扫；已成功会话通过自身游标跳过旧窗口。用户新消息更新会话时间，留待后续扫描。每轮提问仍读取 MongoDBStore 中的用户偏好加入 Prompt，当前要求和业务规则优先；业务历史及游标读取更新均通过 Java，偏好由 Python 直接读写。详见第 20 文档第 18 节。
 
-```text
-多模型适配
-Agent Loop
-Function Tool / Toolset
-RunContext 与类型化依赖注入
-结构化输出及校验重试
-消息历史
-流式输出
-Tracing / Evaluation
-可选 Harness、Memory、Context Management 与 Durable Execution
-```
+### 16.14 已上线评测
 
-基本执行过程：
-
-```text
-agent.run(user_prompt, deps, message_history)
-→ 调用模型
-→ 模型产生 Tool Call
-→ Pydantic 校验 Tool 参数
-→ 执行 Tool，并把结果返回模型
-→ 继续循环
-→ Pydantic 校验最终结构化输出
-```
-
-它与现有方案不是叠加关系，而是可替代的另一种 Agent Runtime；当前落地路线不采用它：
-
-```text
-当前路线：FastAPI + Pydantic + LangChain `create_agent` + PostgreSQL checkpointer + 应用层会话与任务管理
-可选替代：FastAPI + Pydantic + Pydantic AI
-```
-
-大致替代关系：
-
-| 能力 | 本方案的实现方式 |
+| 范围 | 当前做法 |
 | --- | --- |
-| Pydantic 数据校验 | 使用 Pydantic |
-| 面向前端的 SSE | Java Controller + `SseEmitter`；生成逻辑由后台线程池执行 |
-| Python AI 服务流式响应 | FastAPI 返回给 Java 后台线程，由 Java 转发到前端 |
-| 模型、Message、Tool Calling | LangChain `create_agent` 与模型 provider 集成包 |
-| 普通多轮上下文 | 同一 thread 的 PostgreSQL checkpoint state + 同步滚动摘要 |
-| 后台任务重启后重试 | MySQL/MongoDB 任务状态 + worker/队列或定时扫描 + 幂等控制 |
-| Agent 状态 checkpoint | LangGraph runtime 通过 PostgreSQL saver 持久化；应用层负责任务发现/重触发 |
+| Python 效果评测 | 独立 evals，复用生产 Agent，真实模型 + MockTransport 工具响应 |
+| Mock 边界 | 指定工具 HTTP 客户端，按方法、路径与参数匹配，不伪造模型或观测数据 |
+| Trace | 查询已有 Langfuse 埋点，收集相关 Trace/Observations，不增加测试专用内存采集器 |
+| 最终结果 | Python 内容处理后的结果；完整链路另核对 SSE 与 Java 历史 |
+| 人工交互 | 等实际 interrupt 后校验并提供预设回复/同意/拒绝，不强制制造追问 |
+| 判定 | 规则通过/失败，不用 LLM 评分或主观综合分数，每例一次 |
+| 链路与故障 | 单独运行 Java、MQ、Redis、checkpoint、业务保存及重启恢复测试 |
+| 观测缺失 | 有限等待异步上报、读取必要分页，缺失单列采集失败，不判通过 |
 
-对 HP 的判断：
+工具提议不等于真实执行，副作用与重复写入需用业务结果验证。中断、恢复和重试可能关联多个 Trace，应收集完整记录；规则事实检查不等于开放语义全部正确。详见第 20 文档第 16 节。
 
-- HP 当前使用 LangChain `create_agent`，接受其底层 LangGraph runtime，并通过 PostgreSQL saver 持久化 Agent thread；应用代码不手写图；
-- `conversation_id` 标识完整聊天，每次提问使用新的 `turn_id`；追问结束当前 turn，用户补充后新建 turn 由 Python 恢复摘要后的 state；推荐 `thread_id = conversation_id`；
-- checkpoint 提供恢复状态，但不负责服务重启后的任务发现和重触发；需要该能力时由任务状态、worker/队列或扫描器实现，并为写操作设置幂等键；
-- 用户断网后，Java 后台线程继续消费 Python 模型流并保存完整回答；客户端可重连查询完整回答，不补发已错过的 token；
-- 不建议同一版本同时采用 Pydantic AI Agent Loop、LangChain Agent 和自定义 Tool Loop，当前选择 LangChain `create_agent`；
-- Pydantic AI Harness 适合作为 Memory、Context、安全、Trace 和 Evaluation 的参考，不代表 HP 必须采用其 Coding Agent 产品。
+### 16.15 停机与可靠性边界
+
+Java 使用 Spring Boot graceful shutdown 和 timeout-per-shutdown-phase: 20s，即每个关闭阶段等待配置，不承诺进程恰好 20 秒退出，不增加专门 SSE 迁移适配。
+
+Python 没有做 LangGraph drain，依靠 RabbitMQ 未 ACK 重投和 checkpoint 恢复，接受未完成步骤重跑。不能写成 drain 保证本轮无中断结束。
+
+Java 同步投递 RabbitMQ 时捕获报错并最多重试 3 次，多次失败回滚本次数据库操作并返回失败。Java 在保存任务与投递之间宕机的自动补偿尚未实现，Outbox 仍为优化；catch 重试和数据库事务不能据此被描述为已覆盖所有宕机场景。
